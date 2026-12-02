@@ -209,15 +209,20 @@ class SheetsConnector(BaseConnection):
         missing_ok: bool = False,
     ) -> SheetsWorkbook:
         """
-        Read one spreadsheet -- properties, tab list and tab values -- in TWO
+        Read one spreadsheet -- properties, tab list and tab values -- in THREE
         Sheets requests, however many tabs are wanted.
 
         This is the method to reach for when a job reads several tabs of a file
         and also records what it saw (title, time zone, the full tab list).
         Assembling the same picture from get_spreadsheet() + worksheets() +
         get_all_values() per tab costs 2 + 3N requests against a 60/minute
-        ceiling; this costs 2. See get_tabs_values() for the values-only form
-        and the read-budget rationale.
+        ceiling; this costs 3 flat. See get_tabs_values() for the values-only
+        form and the read-budget rationale.
+
+        Three and not two because gspread's open_by_key fetches the file's
+        metadata and keeps only `properties`, discarding the sheets array -- so
+        the tab list costs a second fetch no matter what. That is the floor for
+        anything built on gspread's Spreadsheet object.
 
         `timezone` is the file's own setting, which is NOT always the zone its
         timestamps are written in -- an integration can write local wall-clock
@@ -320,9 +325,9 @@ class SheetsConnector(BaseConnection):
         Reading N tabs with get_all_values() costs 3N Sheets requests, because
         gspread caches no metadata: both get_worksheet() and the Worksheet
         lookup inside it issue their own spreadsheets.get, and then the values
-        read is a third. This method spends ONE metadata request (to resolve the
-        tab list) plus ONE values:batchGet for every range, so the cost is 2 per
-        FILE however many tabs are read.
+        read is a third. This method spends two metadata requests (opening the
+        file, then resolving its tab list) plus ONE values:batchGet for every
+        range, so the cost is 3 per FILE however many tabs are read.
 
         That matters because the Sheets read quota is 60 requests per MINUTE per
         USER, and "user" is the service account -- one bucket shared by every job

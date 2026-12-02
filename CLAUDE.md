@@ -108,13 +108,18 @@ ceiling on 2026-10-27 at 21 tabs across 9 files (72 requests), and the symptom
 was not an error anyone would read: a 429 is recorded per-source as "refused",
 which looks exactly like an empty tab.
 
-**`get_workbook(spreadsheet_id, [tabs])` is the answer**: one metadata request
-plus one `values:batchGet`, so the cost is 2 per FILE however many tabs are read.
-It returns a `SheetsWorkbook` — title, timezone, **every** tab name (not just the
-ones read, so a caller can notice a tab added or renamed without reading it) and
-the values. `get_tabs_values()` is the values-only form and delegates to it; use
-`get_workbook` whenever you also want the metadata, or you pay for it twice.
-`get_all_values` is still right for a single tab.
+**`get_workbook(spreadsheet_id, [tabs])` is the answer**: two metadata requests
+plus one `values:batchGet`, so the cost is **3 per FILE** however many tabs are
+read. It returns a `SheetsWorkbook` — title, timezone, **every** tab name (not
+just the ones read, so a caller can notice a tab added or renamed without
+reading it) and the values. `get_tabs_values()` is the values-only form and
+delegates to it; use `get_workbook` whenever you also want the metadata, or you
+pay for it twice. `get_all_values` is still right for a single tab.
+
+Three rather than two is a floor, not an oversight: `open_by_key` fetches the
+file's metadata and keeps only `properties`, discarding the sheets array, so the
+tab list costs a second fetch for anything built on gspread's Spreadsheet.
+Measured on ep-syncs' 21-tab/9-file registry: **72 requests → 27.**
 
 A workbook's `timezone` is the file's own setting and is **not** always the zone
 its timestamps are written in — an integration can write local wall-clock times
