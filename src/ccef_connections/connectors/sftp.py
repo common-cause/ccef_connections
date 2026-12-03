@@ -57,6 +57,38 @@ logger = logging.getLogger(__name__)
 DEFAULT_PORT = 22
 DEFAULT_PREFIX = "ROI_SFTP"
 
+# Key exchanges on 256-bit elliptic curves (X25519, P-256). NSA's 2026-12 PQC
+# advisory is read as "get off 256-bit ECC" by an attack AI labs disclosed;
+# traffic keyed with these may be decryptable later by anyone who recorded it.
+# They go to the BACK of our list, not off it: SSH uses the first method on the
+# CLIENT's list that the server also offers (RFC 4253 s7.1), so a server that
+# offers P-384 or 4096-bit DH now gets that, and a server offering only these
+# still connects exactly as before. ROI's Cerberus server offers nistp256/384/
+# 521 + DH-GEX and was negotiating nistp256 (measured 2026-12-03).
+# See claude-projects docs/pq_transition_plan_2026-12.md.
+LAST_RESORT_KEX = (
+    "curve25519-sha256",
+    "curve25519-sha256@libssh.org",
+    "ecdh-sha2-nistp256",
+)
+
+
+def prefer_strong_kex(transport: Any) -> Any:
+    """
+    Reorder a paramiko Transport's key-exchange preference so 256-bit-curve
+    methods are tried last. Call before ``transport.connect()``/``start_client()``.
+
+    Never removes a method, so it cannot turn a working connection into a
+    failing one. Returns the transport for chaining (e.g. as the body of an
+    ``SSHClient.connect(transport_factory=...)``).
+    """
+    options = transport.get_security_options()
+    current = list(options.kex)
+    options.kex = [k for k in current if k not in LAST_RESORT_KEX] + [
+        k for k in current if k in LAST_RESORT_KEX
+    ]
+    return transport
+
 
 @dataclass(frozen=True)
 class RemoteFile:
@@ -261,6 +293,7 @@ class SFTPConnector(BaseConnection):
 
         try:
             transport = paramiko.Transport((self._host, self._port))
+            prefer_strong_kex(transport)
             transport.connect()
         except Exception as e:
             raise ConnectionError(

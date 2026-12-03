@@ -221,7 +221,13 @@ class BigQueryConnector(BaseConnection):
             )
 
         results = self.query(sql, params, timeout)
-        df = results.to_dataframe()
+        # REST, never the BigQuery Storage Read API. If google-cloud-bigquery-
+        # storage is installed, to_dataframe() would otherwise switch to gRPC,
+        # whose bundled BoringSSL offers ONLY P-256 key exchange (measured
+        # 2026-12-03) -- the curve NSA's PQC advisory is read as calling out.
+        # REST goes through the stdlib ssl module, which negotiates the
+        # post-quantum hybrid once the interpreter carries OpenSSL >= 3.5.
+        df = results.to_dataframe(create_bqstorage_client=False)
         logger.debug(f"Converted query results to DataFrame: {len(df)} rows")
         return df
 

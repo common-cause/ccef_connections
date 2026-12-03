@@ -15,7 +15,12 @@ import pytest
 # "entropy source strength too weak". Importing first makes the lazy import a
 # cache hit.
 
-from ccef_connections.connectors.sftp import RemoteFile, SFTPConnector
+from ccef_connections.connectors.sftp import (
+    LAST_RESORT_KEX,
+    RemoteFile,
+    SFTPConnector,
+    prefer_strong_kex,
+)
 from ccef_connections.exceptions import (
     AuthenticationError,
     ConfigurationError,
@@ -68,6 +73,57 @@ def connected():
     connector._sftp = MagicMock()
     connector._is_connected = True
     return connector
+
+
+# -- Key-exchange preference ---------------------------------------------------
+
+
+@pytest.fixture
+def real_transport():
+    """A real, never-connected paramiko Transport over a local socketpair."""
+    import socket
+
+    a, b = socket.socketpair()
+    transport = paramiko.Transport(a)
+    yield transport
+    transport.close()
+    a.close()
+    b.close()
+
+
+def test_prefer_strong_kex_moves_256_bit_curves_last(real_transport):
+    prefer_strong_kex(real_transport)
+    after = list(real_transport.get_security_options().kex)
+
+    weak = [k for k in after if k in LAST_RESORT_KEX]
+    assert weak, "paramiko should still offer the 256-bit methods as a fallback"
+    assert after[-len(weak):] == weak
+    assert after[0] not in LAST_RESORT_KEX
+
+
+def test_prefer_strong_kex_never_removes_a_method(real_transport):
+    # Removing a method could turn a working connection into a failing one;
+    # reordering cannot, because SSH picks the first CLIENT method the server
+    # also offers.
+    before = sorted(real_transport.get_security_options().kex)
+    prefer_strong_kex(real_transport)
+    assert sorted(real_transport.get_security_options().kex) == before
+
+
+def test_connect_reorders_kex_before_negotiating():
+    order = []
+    fake_transport = MagicMock()
+    fake_transport.get_security_options.return_value.kex = ("curve25519-sha256@libssh.org", "ecdh-sha2-nistp384")
+    fake_transport.connect.side_effect = lambda: order.append(
+        tuple(fake_transport.get_security_options.return_value.kex)
+    )
+    with patch.dict("os.environ", _env(), clear=True), patch(
+        "paramiko.Transport", return_value=fake_transport
+    ), patch.object(SFTPConnector, "_verify_host"), patch("paramiko.SFTPClient"):
+        connector = _make(credentials={"ROI_SFTP_PASSWORD": "pw"})
+        connector.connect()
+
+    assert order == [("ecdh-sha2-nistp384", "curve25519-sha256@libssh.org")]
 
 
 # -- Configuration -----------------------------------------------------------

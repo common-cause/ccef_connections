@@ -358,6 +358,20 @@ class TestQueryToDataframe:
         mock_results.to_dataframe.assert_called_once()
 
     @patch("ccef_connections.connectors.bigquery.BigQueryConnector.query")
+    def test_query_to_dataframe_never_uses_the_grpc_storage_api(self, mock_query, connected_connector):
+        # grpcio's BoringSSL offers only P-256 key exchange; REST rides the
+        # stdlib ssl module and gets the post-quantum hybrid. Regression guard:
+        # a bare to_dataframe() would silently switch to gRPC the day someone
+        # installs google-cloud-bigquery-storage.
+        mock_results = MagicMock()
+        mock_results.to_dataframe.return_value = MagicMock(__len__=MagicMock(return_value=0))
+        mock_query.return_value = mock_results
+
+        connected_connector.query_to_dataframe("SELECT 1")
+
+        assert mock_results.to_dataframe.call_args.kwargs.get("create_bqstorage_client") is False
+
+    @patch("ccef_connections.connectors.bigquery.BigQueryConnector.query")
     def test_query_to_dataframe_with_params(self, mock_query, connected_connector):
         mock_results = MagicMock()
         mock_df = MagicMock()
