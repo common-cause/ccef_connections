@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ccef-connections"
-version = "0.37.0"
+version = "0.38.0"
 description = "Reusable connection library for CCEF data integrations"
 authors = [{name = "Common Cause Education Fund"}]
 license = {text = "MIT"}
@@ -18,6 +18,9 @@ dependencies = [
     "requests>=2.31.0",
     "tenacity>=8.2.0",
     "python-dotenv>=1.0.0",
+    # zoneinfo has no time zone database on Windows without it (ROI CRM
+    # pledge dates are converted from US Eastern).
+    "tzdata; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
