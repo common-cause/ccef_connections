@@ -629,8 +629,14 @@ new_donation = roi.create_donation(donor_id, amount=100.00, fund_code="GEN")
 
 # Work with pledges
 pledges = roi.list_pledges(donor_id)
-new_pledge = roi.create_pledge(donor_id, amount=25.00, frequency="monthly")
-roi.update_pledge(donor_id, new_pledge["pledge_id"], amount=50.00)
+new_pledge = roi.create_pledge(
+    donor_id, pledge_date="2026-11-17", first_payment_date="2026-11-17",
+    pledge_type_code="SUSTAINER", pledge_duration_code="SUSTAINER",
+    payment_plan_code="MONTHLY", pledge_ack_code="NO_ACKNOWLEDGEMENT",
+    payment_method_code="GENERIC CREDITCARD", payment_amount="5.00", currency_code="USD",
+    origination_code="AHQ000MSWNPE", fund_allocation_code="C4",
+)
+roi.update_pledge(donor_id, new_pledge["pledge_id"], origination_code="AHQ000MSWNPE")
 
 # Contact info — phones
 phones = roi.list_phones(donor_id)
@@ -1551,7 +1557,7 @@ Provides access to ROI CRM donor and fundraising data via OAuth2 Client Credenti
 
 - `list_pledges(donor_id, **kwargs)` - List all pledges
 - `get_pledge(donor_id, pledge_id)` - Get a single pledge
-- `create_pledge(donor_id, **kwargs)` - Create a pledge (e.g. `amount`, `frequency`, `start_date`)
+- `create_pledge(donor_id, **kwargs)` - Create a pledge, with fields named as GET returns them (`pledge_date`, `payment_plan_code`, `payment_amount`, ...). `pledge_date` / `first_payment_date` can be a `date` or `"YYYY-MM-DD"`; they are sent as midnight US Eastern in UTC, because ROI rejects a bare date and stores midnight UTC as the day before. Code values must come from `get_codes()`
 - `update_pledge(donor_id, pledge_id, **kwargs)` - Update pledge fields (PATCH)
 - `add_pledge_flag(donor_id, pledge_id, **kwargs)` - Add a flag to a pledge
 

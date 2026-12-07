@@ -2,6 +2,7 @@
 
 import json
 import time
+from datetime import date, datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,6 +12,7 @@ from ccef_connections.connectors.roi_crm import (
     ROI_API_BASE,
     ROI_TOKEN_URL,
     ROICRMConnector,
+    roi_datetime,
 )
 from ccef_connections.exceptions import (
     AuthenticationError,
@@ -701,6 +703,71 @@ class TestPledges:
         assert result["pledge_id"] == 1001
         body = mock_request.call_args.kwargs["json"]
         assert body["frequency"] == "monthly"
+        assert mock_request.call_args.kwargs["params"] is None
+
+    @patch("ccef_connections.connectors.roi_crm.requests.request")
+    def test_create_pledge_sends_dates_as_eastern_midnight(
+        self, mock_request, connected_connector
+    ):
+        # 2026-12-07 live: "2026-11-17T00:00:00.000Z" landed as 11-16 in ROI;
+        # "2026-11-17T05:00:00.000Z" landed as 11-17.
+        mock_request.return_value = _make_response(201, {"pledge_id": 1002})
+
+        connected_connector.create_pledge(
+            12345, pledge_date="2026-11-17", first_payment_date=date(2026, 7, 15)
+        )
+
+        body = mock_request.call_args.kwargs["json"]
+        assert body["pledge_date"] == "2026-11-17T05:00:00.000Z"
+        assert body["first_payment_date"] == "2026-07-15T04:00:00.000Z"
+
+    @patch("ccef_connections.connectors.roi_crm.requests.request")
+    def test_create_pledge_does_not_mutate_caller_kwargs(
+        self, mock_request, connected_connector
+    ):
+        mock_request.return_value = _make_response(201, {"pledge_id": 1003})
+        fields = {"pledge_date": "2026-11-17"}
+
+        connected_connector.create_pledge(12345, **fields)
+
+        assert fields == {"pledge_date": "2026-11-17"}
+
+    @patch("ccef_connections.connectors.roi_crm.requests.request")
+    def test_create_pledge_custom_fields_adds_query_param(
+        self, mock_request, connected_connector
+    ):
+        mock_request.return_value = _make_response(201, {"pledge_id": 1004})
+
+        connected_connector.create_pledge(
+            12345, custom_fields=[{"code": "EXTERNAL_PLEDGE_ID", "value": "AB1"}]
+        )
+
+        assert mock_request.call_args.kwargs["params"] == {"pledges.custom": "true"}
+
+
+class TestRoiDatetime:
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ("2026-11-17", "2026-11-17T05:00:00.000Z"),  # EST
+            ("2026-07-15", "2026-07-15T04:00:00.000Z"),  # EDT
+            # Switch days: midnight is before the 2 AM change.
+            ("2026-03-08", "2026-03-08T05:00:00.000Z"),
+            ("2026-11-01", "2026-11-01T04:00:00.000Z"),
+            (date(2026, 11, 17), "2026-11-17T05:00:00.000Z"),
+            # Naive datetime is read as Eastern.
+            (datetime(2026, 11, 17, 9, 30), "2026-11-17T14:30:00.000Z"),
+            # Aware datetime is converted.
+            (
+                datetime(2026, 11, 17, 12, 0, tzinfo=timezone.utc),
+                "2026-11-17T12:00:00.000Z",
+            ),
+            # A string with a time is passed through unchanged.
+            ("2026-11-17T12:00:00.000Z", "2026-11-17T12:00:00.000Z"),
+        ],
+    )
+    def test_conversion(self, value, expected):
+        assert roi_datetime(value) == expected
 
     @patch("ccef_connections.connectors.roi_crm.requests.request")
     def test_update_pledge(self, mock_request, connected_connector):
