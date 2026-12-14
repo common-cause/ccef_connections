@@ -72,9 +72,19 @@ class ActionNetworkConnector(BaseConnection):
         ... )
     """
 
-    def __init__(self) -> None:
-        """Initialize the Action Network connector."""
+    def __init__(self, credential_name: str = "ACTION_NETWORK_API_KEY") -> None:
+        """
+        Initialize the Action Network connector.
+
+        Args:
+            credential_name: Which API key to use, without the ``_PASSWORD``
+                suffix. An AN key reaches only the group it was generated
+                for, so a second group (e.g. a C3 group beside the C4 one)
+                needs its own credential, e.g. ``ACTION_NETWORK_C3_API_KEY``.
+                Defaults to the original single key.
+        """
         super().__init__()
+        self.credential_name = credential_name
         self._api_key: Optional[str] = None
 
     def connect(self) -> None:
@@ -86,7 +96,7 @@ class ActionNetworkConnector(BaseConnection):
             ConnectionError: If connection setup fails
         """
         try:
-            self._api_key = self._credential_manager.get_action_network_key()
+            self._api_key = self._credential_manager.get_action_network_key(self.credential_name)
             self._is_connected = True
             logger.info("Successfully connected to Action Network")
         except CredentialError:

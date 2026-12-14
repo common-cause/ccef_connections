@@ -117,6 +117,14 @@ class TestConnect:
         with pytest.raises(ConnectionError, match="Failed to connect to Action Network"):
             c.connect()
 
+    def test_connect_uses_named_credential(self):
+        """A second group's key is chosen by credential name."""
+        c = ActionNetworkConnector(credential_name="ACTION_NETWORK_C3_API_KEY")
+        c._credential_manager.get_action_network_key = MagicMock(return_value="c3-key")
+        c.connect()
+        c._credential_manager.get_action_network_key.assert_called_once_with("ACTION_NETWORK_C3_API_KEY")
+        assert c._api_key == "c3-key"
+
     def test_disconnect(self, connected):
         connected.disconnect()
         assert not connected.is_connected()
@@ -1210,6 +1218,18 @@ class TestCredentials:
         with patch.dict("os.environ", {"ACTION_NETWORK_API_KEY_PASSWORD": "test-key"}):
             key = cm.get_action_network_key()
             assert key == "test-key"
+
+    def test_get_action_network_key_named(self):
+        """A named credential reads that credential, not the default key."""
+        from ccef_connections.core.credentials import CredentialManager
+
+        cm = object.__new__(CredentialManager)
+        cm._credentials_cache = {}
+        cm._env_loaded = True
+        with patch.dict("os.environ", {"ACTION_NETWORK_API_KEY_PASSWORD": "c4-key",
+                                       "ACTION_NETWORK_C3_API_KEY_PASSWORD": "c3-key"}):
+            assert cm.get_action_network_key("ACTION_NETWORK_C3_API_KEY") == "c3-key"
+            assert cm.get_action_network_key() == "c4-key"
 
     def test_get_action_network_key_missing(self):
         """Test error when AN key is missing."""

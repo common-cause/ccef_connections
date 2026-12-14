@@ -221,9 +221,13 @@ class CredentialManager:
             )
         return creds
 
-    def get_action_network_key(self) -> str:
+    def get_action_network_key(self, credential_name: str = "ACTION_NETWORK_API_KEY") -> str:
         """
-        Get the Action Network API key.
+        Get an Action Network API key.
+
+        Args:
+            credential_name: The credential, without ``_PASSWORD``. Each AN
+                group has its own key; the default is the original one.
 
         Returns:
             The Action Network API key
@@ -231,7 +235,7 @@ class CredentialManager:
         Raises:
             CredentialError: If the credential is missing
         """
-        return str(self.get_credential("ACTION_NETWORK_API_KEY"))
+        return str(self.get_credential(credential_name))
 
     def get_zoom_credentials(self) -> Dict[str, Any]:
         """
