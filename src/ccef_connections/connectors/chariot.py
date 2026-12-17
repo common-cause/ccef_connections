@@ -21,17 +21,24 @@ between sessions and is the documented default (CCEF, 8 September 2026).
 ⚠ **The base path is `/v1/`.** The published Chariot docs advertise `/api/...`
 paths; those 404 against this key. Verified 2 and 8 September 2026.
 
-## What the API does NOT carry
+## The gift date: ``effective_date``
 
-⚠ **There is no "effective date" / "Created On" on a donation.** The only dates
-are ``created_at`` (when Chariot created the record — which is the day the money
-was *received*, not the day the grant was issued), ``settlement.received_at``,
-``settlement.settled_at`` and ``updated_at``. The Chariot **UI CSV export** has a
-``Created On`` column carrying the grant's own date, and it can differ by weeks:
-donation ``donation_01m092nx…`` is ``Created On`` 2026-08-18 against ``created_at``
-2026-08-31. Searched exhaustively on 8 September 2026 — every field of the
-donation, ``/v1/grants`` (empty), and all six custom properties (all workflow
-enums, no date). **If you need the grant date, you still need the CSV export.**
+A donation's ``effective_date`` (``2026-12-17T00:00:00Z``, midnight UTC) is the
+dashboard's **Created On**: the grant's own date. Use :func:`effective_date`.
+Chariot added it to REST between September and December 2026. On 17 December 2026
+it was on all 395 of CCEF's donations and equal to the UI export's Created On on
+all 390 checked, workplace giving (Benevity, YourCause, CyberGrants, Colorado
+Gives) included.
+
+⚠ **``created_at`` is NOT the gift date.** It is when Chariot created the record:
+for workplace giving, the day the batched disbursement arrived, weeks after the
+grant (donation ``donation_01m092nx…``: Created On 2026-08-18, ``created_at``
+2026-08-31). Before ``effective_date`` existed, the only source for the real date
+was the UI CSV export.
+
+⚠ **``effective_date`` can move.** A DAF gift is re-dated to the day it settles
+(seen November 2026: Created On 11/03, then 11/05 once settled). Read it fresh
+rather than storing it once.
 
 ## Pagination
 
@@ -105,6 +112,10 @@ def effective_date(donation: Dict[str, Any]) -> Dict[str, Any]:
     Returns ``{"date": "YYYY-MM-DD" | None, "certain": bool, "platform": str,
     "why": str}``.
 
+    The donation's own ``effective_date`` (the dashboard's Created On) when it has
+    one: certain, whatever the platform. Without it (a record from before Chariot
+    added the field, or a test fixture) this falls back to ``created_at``, as below.
+
     ⚠ **`created_at` is the effective date for DAF platforms and NOT for workplace
     giving.** Measured 9 September 2026 against the 12 donations whose true
     ``Created On`` is known from a Chariot UI export:
@@ -117,12 +128,10 @@ def effective_date(donation: Dict[str, Any]) -> Dict[str, Any]:
     same day. A workplace-giving intermediary accumulates matches and disburses in a
     batch, so Chariot first sees the gift weeks after it was effective.
 
-    ⚠ **For a delayed platform the true date is NOT recoverable from this API.** It
-    sits in the vendor's own disbursement report, attached to the donation as an
-    artifact — ``disbursement-report-221967.csv`` on the August row. ``/v1/files/{id}``
-    returns that file's *metadata*, but there is **no download route**: every one of
-    ``/download``, ``/content``, ``/v1/artifacts/{id}`` returns 404. So the content
-    cannot be read programmatically, and the only source is a UI export.
+    For a delayed platform ``created_at`` can't give the true date: without
+    ``effective_date`` it was only in the vendor's disbursement report, attached as
+    an artifact the API can't download (``/v1/files/{id}`` gives metadata only), or
+    in a UI export.
 
     ⚠ **Do not average this risk away.** Workplace giving was **90% of August 2026's
     Chariot money** ($214.39 of $239.39) on one row out of two. Being wrong on the
@@ -132,6 +141,10 @@ def effective_date(donation: Dict[str, Any]) -> Dict[str, Any]:
     and treat ``certain=False`` as "this needs the export or a human".
     """
     plat = ((donation.get("platform") or {}).get("name") or "").strip()
+    effective = (donation.get("effective_date") or "")[:10] or None
+    if effective:
+        return {"date": effective, "certain": True, "platform": plat,
+                "why": "the donation's effective_date (the dashboard's Created On)"}
     created = (donation.get("created_at") or "")[:10] or None
     if plat.lower() in DELAYED_PLATFORMS:
         return {"date": created, "certain": False, "platform": plat,
