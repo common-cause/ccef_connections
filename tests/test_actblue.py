@@ -76,7 +76,7 @@ class TestConnect:
 
 
 class TestRequestCsv:
-    @patch("ccef_connections.connectors.actblue.requests.request")
+    @patch("ccef_connections.connectors.actblue._http")
     def test_posts_type_and_iso_dates(self, mock_req, ab):
         from datetime import date
         mock_req.return_value = _resp(body={"id": "csv-1"})
@@ -92,7 +92,7 @@ class TestRequestCsv:
         with pytest.raises(ValueError):
             ab.request_csv("everything", "2026-01-01", "2026-01-02")
 
-    @patch("ccef_connections.connectors.actblue.requests.request")
+    @patch("ccef_connections.connectors.actblue._http")
     def test_401_is_authentication_error(self, mock_req, ab):
         mock_req.return_value = _resp(401, text="Invalid API credentials")
         with pytest.raises(AuthenticationError):
@@ -101,34 +101,59 @@ class TestRequestCsv:
 
 class TestWaitAndDownload:
     @patch("ccef_connections.connectors.actblue.time.sleep")
-    @patch("ccef_connections.connectors.actblue.requests.request")
+    @patch("ccef_connections.connectors.actblue._http")
     def test_polls_until_download_url(self, mock_req, _sleep, ab):
         mock_req.side_effect = [_resp(body={"status": "in_progress"}),
                                 _resp(body={"status": "complete", "download_url": "https://dl"})]
         assert ab.wait_for_csv("csv-1") == "https://dl"
         assert mock_req.call_count == 2
 
-    @patch("ccef_connections.connectors.actblue.requests.request")
+    @patch("ccef_connections.connectors.actblue._http")
     def test_failed_status_raises(self, mock_req, ab):
         mock_req.return_value = _resp(body={"status": "failed"})
         with pytest.raises(ConnectionError, match="failed"):
             ab.wait_for_csv("csv-1")
 
-    @patch("ccef_connections.connectors.actblue.requests.get")
+    @patch("ccef_connections.connectors.actblue._http")
     def test_download_parses_csv_with_bom(self, mock_get, ab):
         mock_get.return_value = _resp(content="﻿Receipt ID,Amount\nAB1,5.00\n".encode("utf-8"))
         assert ab.download_csv("https://dl") == [{"Receipt ID": "AB1", "Amount": "5.00"}]
 
 
 class TestHealthCheck:
-    @patch("ccef_connections.connectors.actblue.requests.get")
+    @patch("ccef_connections.connectors.actblue._http")
     def test_404_means_authenticated(self, mock_get, ab):
         ab.connect()
         mock_get.return_value = _resp(404, text="CSV request not found")
         assert ab.health_check() is True
 
-    @patch("ccef_connections.connectors.actblue.requests.get")
+    @patch("ccef_connections.connectors.actblue._http")
     def test_401_means_bad_key(self, mock_get, ab):
         ab.connect()
         mock_get.return_value = _resp(401)
         assert ab.health_check() is False
+
+
+class TestTLSContext:
+    """ActBlue 403s urllib3's default TLS context (17 Dec 2026); every call must go
+    through _http's session, whose https adapter uses the stdlib default context."""
+
+    def test_https_adapter_uses_stdlib_context(self):
+        import ssl
+        from ccef_connections.connectors import actblue as mod
+        mod._SESSION = None
+        with patch("requests.Session.request") as req:
+            mod._http("GET", "https://secure.actblue.com/x")
+        assert req.called
+        adapter = mod._SESSION.get_adapter("https://secure.actblue.com/x")
+        assert isinstance(adapter, mod._StdlibTLSAdapter)
+        ctx = adapter.poolmanager.connection_pool_kw["ssl_context"]
+        assert isinstance(ctx, ssl.SSLContext)
+        mod._SESSION = None
+
+    def test_no_bare_requests_calls_left(self):
+        import inspect
+        from ccef_connections.connectors import actblue as mod
+        src = inspect.getsource(mod)
+        for bare in ("requests.get(", "requests.request(", "requests.post("):
+            assert bare not in src

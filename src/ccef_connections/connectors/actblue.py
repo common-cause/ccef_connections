@@ -18,6 +18,13 @@ credential's ``uuid`` and ``secret``, stored as ``{"uuid": ..., "secret": ...}``
 There is no whoami endpoint; ``GET /csvs/<random uuid>`` answering 404 "CSV
 request not found" proves the key authenticates (401 = bad key).
 
+⚠ **TLS: every request goes through ``_http``, never bare ``requests``.** ActBlue's
+front door answers urllib3's default TLS context with an HTML "ActBlue — Forbidden" 403,
+whatever the headers or credential; the same request on Python's stdlib default context
+(``ssl.create_default_context()``) authenticates normally. Measured 17 Dec 2026, after
+the connector had read as 403 for both entities since early November while the key was
+fine (a wrong secret gets a JSON 401, not that page).
+
 Date ranges: ``date_range_start`` is inclusive, ``date_range_end`` exclusive,
 both ``YYYY-MM-DD``.
 
@@ -29,11 +36,13 @@ managed_form_contributions, cancelled_recurring_contributions.
 import csv
 import io
 import logging
+import ssl
 import time
 from datetime import date
 from typing import Any, Dict, List, Optional, Union
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from ..core.base import BaseConnection
 from ..core.retry import retry_actblue_operation
@@ -56,6 +65,28 @@ CSV_TYPES = (
 )
 
 DateLike = Union[str, date]
+
+
+class _StdlibTLSAdapter(HTTPAdapter):
+    """An adapter whose connections use Python's stdlib default TLS context instead of
+    urllib3's. ActBlue 403s urllib3's (see the module docstring)."""
+
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["ssl_context"] = ssl.create_default_context()
+        super().init_poolmanager(*args, **kwargs)
+
+
+_SESSION: Optional[requests.Session] = None
+
+
+def _http(method: str, url: str, **kwargs: Any) -> requests.Response:
+    """Every ActBlue HTTP call: one shared session with the stdlib TLS adapter."""
+    global _SESSION
+    if _SESSION is None:
+        session = requests.Session()
+        session.mount("https://", _StdlibTLSAdapter())
+        _SESSION = session
+    return _SESSION.request(method, url, **kwargs)
 
 
 def _iso(d: DateLike) -> str:
@@ -121,8 +152,8 @@ class ActBlueConnector(BaseConnection):
         if not self._is_connected or not self._auth:
             return False
         try:
-            resp = requests.get(
-                f"{ACTBLUE_API_BASE}/csvs/00000000-0000-0000-0000-000000000000",
+            resp = _http(
+                "GET", f"{ACTBLUE_API_BASE}/csvs/00000000-0000-0000-0000-000000000000",
                 auth=self._auth, timeout=30,
             )
             return resp.status_code == 404
@@ -138,7 +169,7 @@ class ActBlueConnector(BaseConnection):
     def _request(self, method: str, path: str, json_body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         self._ensure_connected()
         try:
-            resp = requests.request(
+            resp = _http(
                 method, f"{ACTBLUE_API_BASE}{path}", auth=self._auth,
                 json=json_body, headers={"Accept": "application/json"}, timeout=60,
             )
@@ -201,7 +232,7 @@ class ActBlueConnector(BaseConnection):
     def download_csv(self, download_url: str) -> List[Dict[str, str]]:
         """Download a finished export (URL valid ~10 min) and parse it into rows."""
         try:
-            resp = requests.get(download_url, timeout=120)
+            resp = _http("GET", download_url, timeout=120)
         except requests.RequestException as e:
             raise ConnectionError(f"ActBlue CSV download failed: {e}") from e
         if resp.status_code >= 400:
