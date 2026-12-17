@@ -10,7 +10,10 @@ HTTP via the requests library.
 
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime, timezone
+from datetime import time as dt_time
+from typing import Any, Dict, List, Optional, Union
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -28,6 +31,49 @@ logger = logging.getLogger(__name__)
 ROI_TOKEN_URL = "https://roisolutions.us.auth0.com/oauth/token"
 ROI_API_BASE = "https://app.roicrm.net/api/1.0"
 ROI_AUDIENCE = "https://app.roicrm.net/api/1.0/"  # trailing slash required by Auth0
+
+# ROI keeps its calendar dates in US Eastern time.
+ROI_TIMEZONE = ZoneInfo("America/New_York")
+
+# Pledge fields create_pledge passes through roi_datetime().
+PLEDGE_DATE_FIELDS = ("pledge_date", "first_payment_date")
+
+
+def roi_datetime(value: Union[str, date, datetime]) -> str:
+    """
+    Turn a date into the ISO-8601 UTC timestamp ROI's write API expects.
+
+    ROI rejects a bare date (``"2026-11-17"``) with a generic 500
+    PLEDGE:3100, and it stores a timestamp as the US Eastern date the
+    timestamp falls on. So midnight UTC (``"2026-11-17T00:00:00.000Z"``)
+    lands as 11-16 (7 PM Eastern the day before). Both were found live on
+    2026-12-07. This function sends midnight Eastern, which is 05:00Z in
+    standard time and 04:00Z in daylight time.
+
+    Args:
+        value: A ``date`` or ``"YYYY-MM-DD"`` string (midnight Eastern on
+            that day); a naive ``datetime`` (read as Eastern); an aware
+            ``datetime`` (converted to UTC). A string that already has a
+            time part is passed through unchanged.
+
+    Returns:
+        A string such as ``"2026-11-17T05:00:00.000Z"``.
+
+    Examples:
+        >>> roi_datetime("2026-11-17")
+        '2026-11-17T05:00:00.000Z'
+        >>> roi_datetime("2026-07-15")
+        '2026-07-15T04:00:00.000Z'
+    """
+    if isinstance(value, str):
+        if "T" in value:
+            return value
+        value = date.fromisoformat(value)
+    if isinstance(value, datetime):
+        moment = value if value.tzinfo else value.replace(tzinfo=ROI_TIMEZONE)
+    else:
+        moment = datetime.combine(value, dt_time(0), tzinfo=ROI_TIMEZONE)
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
 class ROICRMConnector(BaseConnection):
@@ -645,19 +691,56 @@ class ROICRMConnector(BaseConnection):
         """
         Create a new pledge for a donor.
 
+        ``pledge_date`` and ``first_payment_date`` go through
+        :func:`roi_datetime`, so a ``date`` or ``"YYYY-MM-DD"`` lands on that
+        day in ROI. A bare date would be rejected, and a midnight-UTC
+        timestamp would land a day early. When ``custom_fields`` is given,
+        the request carries ``?pledges.custom=true``, as in the call that
+        was verified live.
+
+        Code values (``payment_method_code``, ``pledge_ack_code``, ...) must
+        come from the ``/codes/`` endpoints (:meth:`get_codes`). The Swagger
+        example's values (``GENERIC_CC``, ``NEW_NO_ACKNOWLEDGEMENT``) are not
+        valid for CMNC.
+
         Args:
-            donor_id: The ROI CRM donor ID
-            **kwargs: Pledge field values (amount, frequency, start_date, etc.)
+            donor_id: The ROI CRM donor ID (roi_family_id)
+            **kwargs: Pledge field values, as GET returns them
 
         Returns:
             The newly created pledge dict
 
         Examples:
+            Verified live 2026-12-07 (an ActBlue sustainer with no token):
+
             >>> pledge = connector.create_pledge(
-            ...     12345, amount=50.00, frequency="monthly", start_date="2024-02-01"
+            ...     14625493,
+            ...     origination_vendor="ACTBLUE",
+            ...     pledge_date="2026-11-17",
+            ...     first_payment_date="2026-11-17",
+            ...     pledge_type_code="SUSTAINER",
+            ...     pledge_duration_code="SUSTAINER",
+            ...     payment_plan_code="MONTHLY",
+            ...     pledge_ack_code="NO_ACKNOWLEDGEMENT",
+            ...     payment_method_code="GENERIC CREDITCARD",
+            ...     payment_amount="5.00",
+            ...     currency_code="USD",
+            ...     payment_token_id="",
+            ...     auto_renew="false",
+            ...     origination_code="AHQ000MSWNPE",
+            ...     response_code="AHQ000MSWNPE",
+            ...     fund_allocation_code="C4",
+            ...     custom_fields=[{"code": "EXTERNAL_PLEDGE_ID", "value": "AB426687357"}],
             ... )
         """
-        result = self._request("POST", f"/donors/{donor_id}/pledges/", json_body=kwargs)
+        body = dict(kwargs)
+        for field in PLEDGE_DATE_FIELDS:
+            if body.get(field):
+                body[field] = roi_datetime(body[field])
+        params = {"pledges.custom": "true"} if "custom_fields" in body else None
+        result = self._request(
+            "POST", f"/donors/{donor_id}/pledges/", params=params, json_body=body
+        )
         return result or {}
 
     @retry_roi_crm_operation
