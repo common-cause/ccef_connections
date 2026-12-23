@@ -1,6 +1,6 @@
 """Tests for the Google Sheets connector."""
 
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 

@@ -1,7 +1,7 @@
 """Tests for the OpenAI connector."""
 
 import os
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import BaseModel
@@ -545,7 +545,7 @@ class TestContextManager:
 
     def test_context_manager_sets_env_var(self, connector):
         """The context manager should set OPENAI_API_KEY on entry."""
-        with connector as c:
+        with connector:
             assert os.environ.get("OPENAI_API_KEY") == FAKE_API_KEY
 
 
@@ -563,6 +563,73 @@ class TestRetryDecorator:
             "invoke_with_structured_output should be decorated with "
             "@retry_openai_operation (tenacity)"
         )
+
+
+# ── Quota vs. rate limit ─────────────────────────────────────────────
+
+
+class TestQuotaIsNotRetried:
+    """OpenAI reports exhausted quota as HTTP 429, like a rate limit.
+
+    These run the real langchain and openai SDK stack over a fake transport,
+    because the retry being controlled is the SDK's own.
+    """
+
+    @staticmethod
+    def _model(connector, requests_seen, code):
+        import httpx
+
+        def handler(request):
+            requests_seen.append(request)
+            return httpx.Response(
+                429,
+                headers={"retry-after-ms": "1"},
+                json={"error": {"message": "no", "type": code, "code": code}},
+            )
+
+        transport = httpx.MockTransport(handler)
+        return connector.get_chat_model(
+            http_client=httpx.Client(transport=transport),
+            http_async_client=httpx.AsyncClient(transport=transport),
+        )
+
+    @pytest.mark.parametrize(
+        "code, expected_requests",
+        [
+            ("insufficient_quota", 1),
+            ("billing_hard_limit_reached", 1),
+            ("billing_not_active", 1),
+            ("rate_limit_exceeded", 3),  # the SDK's first try + max_retries=2
+        ],
+    )
+    def test_request_count(self, connector, code, expected_requests):
+        import openai
+
+        seen = []
+        llm = self._model(connector, seen, code)
+        with pytest.raises(openai.RateLimitError):
+            llm.invoke("hello")
+        assert len(seen) == expected_requests
+
+    def test_async_client_too(self, connector):
+        import asyncio
+
+        import openai
+
+        seen = []
+        llm = self._model(connector, seen, "insufficient_quota")
+        with pytest.raises(openai.RateLimitError):
+            asyncio.run(llm.ainvoke("hello"))
+        assert len(seen) == 1
+
+    def test_hook_is_added_once_to_the_shared_client(self, connector):
+        """langchain caches one httpx client across models."""
+        from ccef_connections.connectors.openai import _stop_quota_retry
+
+        connector.get_chat_model()
+        llm = connector.get_chat_model()
+        hooks = llm.root_client._client.event_hooks["response"]
+        assert hooks.count(_stop_quota_retry) == 1
 
 
 # ── Edge Cases ───────────────────────────────────────────────────────

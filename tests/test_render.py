@@ -382,7 +382,7 @@ class TestCustomDomains:
     def test_verify_posts_to_the_verify_path(self, mock_request, connected):
         mock_request.return_value = _make_response(200, {})
         assert connected.verify_custom_domain(SERVICE_ID, "dom-1") is True
-        assert mock_request.call_args[0][1].endswith(f"/custom-domains/dom-1/verify")
+        assert mock_request.call_args[0][1].endswith("/custom-domains/dom-1/verify")
         assert mock_request.call_args[0][0] == "POST"
 
 

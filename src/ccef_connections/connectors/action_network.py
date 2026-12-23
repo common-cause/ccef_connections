@@ -12,7 +12,8 @@ OSDI/HAL+JSON format with pagination via ``_links.next.href``.
 
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Union
 
 import requests
 
@@ -51,6 +52,52 @@ ACTION_NETWORK_API_BASE = "https://actionnetwork.org/api/v2"
 _TRANSIENT_GATEWAY_STATUSES = frozenset({502, 503, 504})
 _REPLAY_SAFE_METHODS = frozenset({"GET", "PUT", "DELETE"})
 _GATEWAY_RETRY_DELAYS = (2.0, 5.0)  # seconds before attempts 2 and 3
+
+_TIMESTAMP_FORMATS = (
+    "%Y-%m-%dT%H:%M:%S%z",
+    "%Y-%m-%dT%H:%M:%S.%f%z",
+    "%Y-%m-%dT%H:%M%z",
+)
+
+
+def _utc_timestamp(value: Union[str, datetime]) -> str:
+    """
+    Render a moment as the ``YYYY-MM-DDTHH:MM:SSZ`` Action Network expects.
+
+    Raises:
+        ValueError: If ``value`` has no time zone, or is not a timestamp. AN
+            reads a bare time as UTC, so a local one would be hours off.
+    """
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        for fmt in _TIMESTAMP_FORMATS:
+            try:
+                # str(datetime) puts a space where isoformat() puts the T.
+                moment = datetime.strptime(str(value).strip().replace(" ", "T", 1), fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            raise ValueError(
+                f"{value!r} is not an ISO-8601 timestamp with a time zone. Use a "
+                "UTC string such as '2026-10-01T12:00:00Z', one with an offset, "
+                "or a timezone-aware datetime."
+            )
+    if moment.utcoffset() is None:
+        raise ValueError(
+            f"{value!r} has no time zone, and Action Network would read it as "
+            "UTC. Pass a timezone-aware datetime."
+        )
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_retry_after(value: Any) -> int:
+    """Seconds from a Retry-After header; 1 if it is absent or not a number."""
+    try:
+        return max(int(value), 1)
+    except (TypeError, ValueError):
+        return 1
 
 
 class ActionNetworkConnector(BaseConnection):
@@ -207,7 +254,7 @@ class ActionNetworkConnector(BaseConnection):
             )
 
         if resp.status_code == 429:
-            retry_after = int(resp.headers.get("Retry-After", 1))
+            retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
             raise RateLimitError(
                 f"Action Network rate limit exceeded, retry after {retry_after}s",
                 retry_after=retry_after,
@@ -1041,6 +1088,62 @@ class ActionNetworkConnector(BaseConnection):
         )
         return result or {}
 
+    def wait_for_targeting(
+        self,
+        message_id: str,
+        timeout: float = 300.0,
+        poll_interval: float = 5.0,
+    ) -> Dict[str, Any]:
+        """
+        Wait until a message is ready to send or schedule.
+
+        AN puts a message in ``calculating`` status after every create, and
+        after an update that changes targets, and refuses to send it until it is
+        ``draft`` again with ``total_targeted`` above 0. This only reads; it
+        never sends anything.
+
+        Check ``total_targeted`` on the returned message before a real send: it
+        is the number of people about to be emailed.
+
+        Args:
+            message_id: Message UUID
+            timeout: Seconds to wait before giving up. A rate-limited poll backs
+                off inside :meth:`get_message` and can run past it.
+            poll_interval: Seconds between polls
+
+        Returns:
+            The message resource, in ``draft`` status with a non-empty audience
+
+        Raises:
+            TimeoutError: If targeting is still calculating after ``timeout``
+            ValueError: If the targets resolved to nobody, or the message is no
+                longer a draft (already scheduled, sending or sent)
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            message = self.get_message(message_id)
+            status = message.get("status")
+            if status == "draft":
+                if not message.get("total_targeted"):
+                    raise ValueError(
+                        f"Message {message_id} targets nobody (total_targeted is "
+                        f"{message.get('total_targeted')!r}), so Action Network "
+                        "will not send it."
+                    )
+                return message
+            if status != "calculating":
+                raise ValueError(
+                    f"Message {message_id} is {status!r}, not a draft; it cannot "
+                    "be sent or scheduled."
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Action Network was still calculating targets for message "
+                    f"{message_id} after {timeout:.0f}s"
+                )
+            time.sleep(min(poll_interval, remaining))
+
     @retry_action_network_operation
     def send_message(self, message_id: str) -> Dict[str, Any]:
         """
@@ -1052,7 +1155,7 @@ class ActionNetworkConnector(BaseConnection):
         ``total_targeted`` greater than 0 (i.e. targeting has finished
         calculating and resolved to a non-empty audience); calling this too
         soon after create/update — while AN is still calculating targets —
-        will fail.
+        will fail. Call :meth:`wait_for_targeting` first.
 
         Args:
             message_id: Message UUID
@@ -1065,7 +1168,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def schedule_message(
-        self, message_id: str, scheduled_start_date: str
+        self, message_id: str, scheduled_start_date: Union[str, datetime]
     ) -> Dict[str, Any]:
         """
         Schedule a message for future delivery via AN's schedule helper.
@@ -1076,16 +1179,23 @@ class ActionNetworkConnector(BaseConnection):
 
         Args:
             message_id: Message UUID
-            scheduled_start_date: ISO-8601 UTC timestamp, e.g.
-                ``"2026-10-01T12:00:00Z"``
+            scheduled_start_date: A timezone-aware ``datetime``, or an
+                ISO-8601 string with ``Z`` or an offset, e.g.
+                ``"2026-10-01T12:00:00Z"``. Converted to UTC before sending.
 
         Returns:
             AN's schedule-helper response
+
+        Raises:
+            ValueError: If ``scheduled_start_date`` has no time zone (AN would
+                read a local time as UTC and send hours off) or is not a
+                timestamp
         """
+        start = _utc_timestamp(scheduled_start_date)
         result = self._request(
             "POST",
             f"/messages/{message_id}/schedule",
-            json_body={"scheduled_start_date": scheduled_start_date},
+            json_body={"scheduled_start_date": start},
         )
         return result or {}
 

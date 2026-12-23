@@ -19,6 +19,60 @@ from ..exceptions import ConnectionError, CredentialError
 
 logger = logging.getLogger(__name__)
 
+# OpenAI answers an exhausted quota or a billing problem with HTTP 429, the same
+# status as a rate limit, so the SDK retries it although no wait can fix it. Each
+# call then costs three requests plus backoff before it fails, which stalls a
+# worker pool making many calls.
+_QUOTA_ERROR_CODES = frozenset(
+    {"insufficient_quota", "billing_hard_limit_reached", "billing_not_active"}
+)
+
+
+def _mark_if_quota(response: Any) -> None:
+    """Set the SDK's own ``x-should-retry`` header to false on a quota 429."""
+    try:
+        error = response.json()["error"]
+        codes = {error.get("code"), error.get("type")}
+    except Exception:  # not OpenAI's error shape: leave the SDK's default alone
+        return
+    if codes & _QUOTA_ERROR_CODES:
+        response.headers["x-should-retry"] = "false"
+
+
+def _stop_quota_retry(response: Any) -> None:
+    """httpx response hook: fail on the first quota 429 instead of retrying."""
+    if response.status_code == 429:
+        response.read()
+        _mark_if_quota(response)
+
+
+async def _stop_quota_retry_async(response: Any) -> None:
+    """Async twin of :func:`_stop_quota_retry`."""
+    if response.status_code == 429:
+        await response.aread()
+        _mark_if_quota(response)
+
+
+def _install_quota_hooks(llm: Any) -> None:
+    """
+    Attach the quota hooks to a chat model's HTTP clients.
+
+    langchain shares one cached httpx client between models, so this checks
+    before adding. If a future langchain or openai release moves the client, the
+    hook is skipped and quota errors go back to the SDK's bounded retry.
+    """
+    for attr, hook in (
+        ("root_client", _stop_quota_retry),
+        ("root_async_client", _stop_quota_retry_async),
+    ):
+        http_client = getattr(getattr(llm, attr, None), "_client", None)
+        hooks = getattr(http_client, "event_hooks", None)
+        if not isinstance(hooks, dict):
+            continue
+        response_hooks = list(hooks.get("response", []))
+        if hook not in response_hooks:
+            http_client.event_hooks = {**hooks, "response": [*response_hooks, hook]}
+
 
 class OpenAIConnector(BaseConnection):
     """
@@ -91,6 +145,10 @@ class OpenAIConnector(BaseConnection):
         """
         Get a configured chat model instance.
 
+        Rate limits and transient errors are retried by the ``openai`` SDK
+        (``max_retries=2`` unless overridden). An exhausted quota or billing
+        problem raises ``openai.RateLimitError`` on the first response.
+
         Args:
             model: Model name (default: "gpt-4o")
             temperature: Temperature for generation (default: 0.1)
@@ -111,9 +169,11 @@ class OpenAIConnector(BaseConnection):
             self.connect()
 
         logger.debug(f"Creating chat model: {model} (temperature={temperature})")
-        return init_chat_model(
+        llm = init_chat_model(
             model, model_provider="openai", temperature=temperature, **kwargs
         )
+        _install_quota_hooks(llm)
+        return llm
 
     @retry_openai_operation
     def invoke_with_structured_output(

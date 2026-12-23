@@ -1,5 +1,6 @@
 """Tests for the Action Network connector."""
 
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -662,7 +663,7 @@ class TestEvents:
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_create_event(self, mock_req, connected):
         mock_req.return_value = _make_response(200, {"title": "Rally"})
-        result = connected.create_event("Rally", start_date="2026-03-01T10:00:00Z")
+        connected.create_event("Rally", start_date="2026-03-01T10:00:00Z")
         body = mock_req.call_args.kwargs["json"]
         assert body["title"] == "Rally"
         assert body["start_date"] == "2026-03-01T10:00:00Z"
@@ -726,7 +727,7 @@ class TestPetitions:
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_create_petition(self, mock_req, connected):
         mock_req.return_value = _make_response(200, {"title": "New Petition"})
-        result = connected.create_petition("New Petition", description="Test")
+        connected.create_petition("New Petition", description="Test")
         body = mock_req.call_args.kwargs["json"]
         assert body["title"] == "New Petition"
         assert body["description"] == "Test"
@@ -768,7 +769,7 @@ class TestSignatures:
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_update_signature(self, mock_req, connected):
         mock_req.return_value = _make_response(200, {"id": "s1"})
-        result = connected.update_signature("pet-1", "s1", {"comments": "updated"})
+        connected.update_signature("pet-1", "s1", {"comments": "updated"})
         assert mock_req.call_args.args[0] == "PUT"
 
 
@@ -942,7 +943,7 @@ class TestMessages:
     def test_create_message(self, mock_req, connected):
         mock_req.return_value = _make_response(200, {"subject": "Hello"})
         targets = [{"href": f"{ACTION_NETWORK_API_BASE}/queries/query-1"}]
-        result = connected.create_message(
+        connected.create_message(
             subject="Hello",
             body="<p>World</p>",
             targets=targets,
@@ -1058,6 +1059,143 @@ class TestMessages:
         assert hasattr(method, "retry")
 
 
+class TestScheduleTimestamp:
+    """AN reads the time as UTC, so a time with no zone must never reach it."""
+
+    EASTERN = timezone(timedelta(hours=-4))
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "2026-10-01T12:00:00Z",
+            "2026-10-01T12:00:00.250Z",
+            "2026-10-01T12:00Z",
+            "2026-10-01T08:00:00-04:00",
+            "2026-10-01T08:00:00-0400",
+            "2026-10-01 12:00:00+00:00",
+            datetime(2026, 10, 1, 8, 0, tzinfo=EASTERN),
+            datetime(2026, 10, 1, 12, 0, 0, 999, tzinfo=timezone.utc),
+        ],
+    )
+    @patch("ccef_connections.connectors.action_network.requests.request")
+    def test_normalized_to_utc(self, mock_req, connected, value):
+        mock_req.return_value = _make_response(200, content=b"")
+        connected.schedule_message("msg-1", value)
+        assert mock_req.call_args.kwargs["json"] == {
+            "scheduled_start_date": "2026-10-01T12:00:00Z"
+        }
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "2026-10-01T12:00:00",
+            "2026-10-01",
+            "tomorrow",
+            "",
+            None,
+            datetime(2026, 10, 1, 12, 0),
+        ],
+    )
+    @patch("ccef_connections.connectors.action_network.requests.request")
+    def test_no_time_zone_is_refused(self, mock_req, connected, value):
+        with pytest.raises(ValueError, match="time zone"):
+            connected.schedule_message("msg-1", value)
+        mock_req.assert_not_called()
+
+
+class TestWaitForTargeting:
+    @pytest.fixture
+    def clock(self):
+        """A fake clock that only sleep() advances."""
+        with patch("ccef_connections.connectors.action_network.time") as fake:
+            fake.now = 0.0
+            fake.monotonic.side_effect = lambda: fake.now
+
+            def sleep(seconds):
+                fake.now += seconds
+
+            fake.sleep.side_effect = sleep
+            yield fake
+
+    @staticmethod
+    def _message(status, total=None):
+        return _make_response(200, {"status": status, "total_targeted": total})
+
+    @patch("ccef_connections.connectors.action_network.requests.request")
+    def test_polls_until_draft(self, mock_req, connected, clock):
+        mock_req.side_effect = [
+            self._message("calculating", 0),
+            self._message("calculating", 0),
+            self._message("draft", 42),
+        ]
+        result = connected.wait_for_targeting("msg-1", poll_interval=5)
+        assert result["total_targeted"] == 42
+        assert clock.now == 10
+        # Reads only: nothing here may POST to /send.
+        assert {c.args[0] for c in mock_req.call_args_list} == {"GET"}
+
+    @patch("ccef_connections.connectors.action_network.requests.request")
+    def test_ready_message_returns_without_sleeping(self, mock_req, connected, clock):
+        mock_req.return_value = self._message("draft", 1)
+        connected.wait_for_targeting("msg-1")
+        clock.sleep.assert_not_called()
+
+    @patch("ccef_connections.connectors.action_network.requests.request")
+    def test_times_out_after_a_last_poll(self, mock_req, connected, clock):
+        mock_req.return_value = self._message("calculating")
+        with pytest.raises(TimeoutError, match="msg-1 after 12s"):
+            connected.wait_for_targeting("msg-1", timeout=12, poll_interval=5)
+        assert clock.now == 12
+        assert mock_req.call_count == 4
+
+    @pytest.mark.parametrize("total", [0, None])
+    @patch("ccef_connections.connectors.action_network.requests.request")
+    def test_empty_audience_raises(self, mock_req, connected, clock, total):
+        mock_req.return_value = self._message("draft", total)
+        with pytest.raises(ValueError, match="targets nobody"):
+            connected.wait_for_targeting("msg-1")
+
+    @pytest.mark.parametrize("status", ["scheduled", "sending", "sent", None])
+    @patch("ccef_connections.connectors.action_network.requests.request")
+    def test_non_draft_raises_at_once(self, mock_req, connected, clock, status):
+        """Returning would invite a second send of a message already going out."""
+        mock_req.return_value = self._message(status, 42)
+        with pytest.raises(ValueError, match="not a draft"):
+            connected.wait_for_targeting("msg-1")
+        clock.sleep.assert_not_called()
+
+
+class TestRetryAfter:
+    @staticmethod
+    def _limited(retry_after=None):
+        headers = {} if retry_after is None else {"Retry-After": retry_after}
+        return _make_response(429, text="slow down", headers=headers)
+
+    @pytest.mark.parametrize(
+        "header, expected",
+        [
+            ("30", 32.0),  # AN's create/retarget window, plus the buffer
+            ("600", 60.0),  # capped
+            (None, 3.0),  # absent reads as 1s
+            ("Wed, 21 Oct 2026 07:28:00 GMT", 3.0),  # unparseable, same as absent
+        ],
+    )
+    @patch("tenacity.nap.time.sleep")
+    @patch("ccef_connections.connectors.action_network.requests.request")
+    def test_first_wait(self, mock_req, mock_sleep, connected, header, expected):
+        mock_req.side_effect = [self._limited(header), _make_response(200, {"id": "m"})]
+        assert connected.create_message("Hello") == {"id": "m"}
+        mock_sleep.assert_called_once_with(expected)
+
+    @patch("tenacity.nap.time.sleep")
+    @patch("ccef_connections.connectors.action_network.requests.request")
+    def test_backoff_still_grows_without_the_header(self, mock_req, mock_sleep, connected):
+        mock_req.return_value = self._limited()
+        with pytest.raises(RateLimitError):
+            connected.create_message("Hello")
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [3.0, 4.0, 8.0, 16.0]
+
+
 # ==========================================================================
 # Wrappers
 # ==========================================================================
@@ -1081,7 +1219,7 @@ class TestWrappers:
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_create_wrapper(self, mock_req, connected):
         mock_req.return_value = _make_response(200, {"id": "w2"})
-        result = connected.create_wrapper(header="<h1>Hi</h1>", footer="<p>Bye</p>")
+        connected.create_wrapper(header="<h1>Hi</h1>", footer="<p>Bye</p>")
         body = mock_req.call_args.kwargs["json"]
         assert body["header"] == "<h1>Hi</h1>"
         assert body["footer"] == "<p>Bye</p>"
@@ -1089,7 +1227,7 @@ class TestWrappers:
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_update_wrapper(self, mock_req, connected):
         mock_req.return_value = _make_response(200, {"id": "w1"})
-        result = connected.update_wrapper("w1", {"header": "<h1>Updated</h1>"})
+        connected.update_wrapper("w1", {"header": "<h1>Updated</h1>"})
         assert mock_req.call_args.args[0] == "PUT"
 
 
@@ -1116,14 +1254,14 @@ class TestCustomFields:
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_create_custom_field(self, mock_req, connected):
         mock_req.return_value = _make_response(200, {"name": "district"})
-        result = connected.create_custom_field("district", "text")
+        connected.create_custom_field("district", "text")
         body = mock_req.call_args.kwargs["json"]
         assert body == {"name": "district", "format": "text"}
 
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_update_custom_field(self, mock_req, connected):
         mock_req.return_value = _make_response(200, {"name": "district"})
-        result = connected.update_custom_field("cf-1", {"name": "district_v2"})
+        connected.update_custom_field("cf-1", {"name": "district_v2"})
         assert mock_req.call_args.args[0] == "PUT"
 
 
@@ -1151,14 +1289,14 @@ class TestEventCampaigns:
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_create_event_campaign(self, mock_req, connected):
         mock_req.return_value = _make_response(200, {"title": "New Campaign"})
-        result = connected.create_event_campaign("New Campaign")
+        connected.create_event_campaign("New Campaign")
         body = mock_req.call_args.kwargs["json"]
         assert body["title"] == "New Campaign"
 
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_update_event_campaign(self, mock_req, connected):
         mock_req.return_value = _make_response(200, {"title": "Updated"})
-        result = connected.update_event_campaign("ec-1", {"title": "Updated"})
+        connected.update_event_campaign("ec-1", {"title": "Updated"})
         assert mock_req.call_args.args[0] == "PUT"
 
     @patch("ccef_connections.connectors.action_network.requests.request")

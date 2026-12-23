@@ -1,12 +1,14 @@
 # CCEF Connections
 
-A reusable Python library for Common Cause Education Fund data integrations. Provides unified connection management for Airtable, OpenAI, Google Sheets, BigQuery, HelpScout, Zendesk, Zoom, Action Network, Action Builder, Asana, CallHub, Protect the Vote (PTV), ROI CRM, Geocodio, GitHub, Hex, Civis Platform, Render, Resend (transactional email), Tatango (SMS), Stripe, and PayPal with Civis credential compatibility.
+A reusable Python library for Common Cause Education Fund data integrations. Provides unified connection management for Airtable, OpenAI, Google Sheets, BigQuery, HelpScout, Zendesk, Zoom, Action Network, Action Builder, Asana, CallHub, Protect the Vote (PTV), ROI CRM, ActBlue, Chariot, Geocodio, GitHub, Google Drive, Hex, Civis Platform, Render, SFTP, Resend and Microsoft Graph (email), Tatango (SMS), Snowflake, Stripe, PayPal, and Shopify with Civis credential compatibility.
 
 ## Features
 
 - **Airtable Integration**: Automatic retry, batch operations, formula filtering, base-schema metadata (`get_base_schema`, `list_bases`)
+- **Airtable webhooks**: Live change notification over plain REST — register, refresh and list webhooks, pull the payload stream, verify signatures. Separate from `AirtableConnector` so it needs no extra
 - **OpenAI/ChatGPT**: Langchain integration with structured outputs
 - **Google Sheets**: Read-only configuration management (`SheetsConnector`) plus read/write spreadsheet publishing (`SheetsWriterConnector`)
+- **Google Drive**: Files and folders — find/create folders, upload, rename, and grant, list or revoke access
 - **BigQuery**: Full read/write data warehouse operations
 - **Snowflake**: Read access to the `CMNC_DATA` replica — ROI CRM data, the Unite data model, and the Fivetran mirrors; `(columns, rows)`, dicts or DataFrames
 - **HelpScout**: Automated email processing — read conversations, reply, add notes, close
@@ -25,6 +27,10 @@ A reusable Python library for Common Cause Education Fund data integrations. Pro
 - **Civis**: The platform our scheduled jobs run *on* — jobs, container scripts, workflows, runs, logs and credential metadata, plus live API-key expiry; the transport layer under the `civis-ops` project
 - **Render**: The platform our internal Flask tools run *on* — services and their lifecycle (restart, suspend/resume, scale, plan change, rollback), deploys, app/request/build logs, the event timeline, metrics against the plan's own ceiling, custom domains and DNS verification, and environment variables. Pass `blueprint_path` and it refuses to write env vars that `render.yaml` owns, which Render would silently revert on the next Blueprint sync. `list_events` is the only place an **OOM kill** is recorded — the instance restarts, the health check passes and the dashboard goes back to green, so nothing else in the API says it happened
 - **Email (Resend)**: Transactional email — magic-links, notifications — via Resend's HTTP API
+- **Graph Mail**: Send as an allowlisted Common Cause mailbox through Microsoft Graph, with no signed-in user
+- **SFTP**: Delivery drops — host-key verification and atomic uploads by default
+- **ActBlue**: Read-only CSV exports, one connector instance per ActBlue entity
+- **Chariot**: Read access to DAF and workplace-giving donations and deposits
 - **Stripe**: Read access for reconciliation — charges, refunds, disputes, payouts and balance transactions, across **multiple Stripe accounts** from one connector
 - **PayPal**: Read access to Transaction Search for reconciliation — payments, withdrawals, the DAF sponsor behind each payment, and the withdrawal that paid each one out
 - **Shopify**: Read access to a store's orders (GraphQL Admin API) — line items, totals, refunds, billing address and the Shopify Payments reference — with the Dev Dashboard's 24-hour client credentials token
@@ -38,16 +44,19 @@ A reusable Python library for Common Cause Education Fund data integrations. Pro
 
 Dependencies are split by connector. The base install is lightweight
 (`requests`, `tenacity`, `python-dotenv`) and covers core plus all REST
-connectors: Action Builder, Action Network, Asana, CallHub, Civis, Email (Resend),
-Geocodio, GitHub, HelpScout, Hex, PayPal, PTV, ROI CRM, Shopify, SignUpGenius, Tatango, and Zoom. Heavier connectors are opt-in via extras:
+connectors: ActBlue, Action Builder, Action Network, Airtable webhooks, Asana, CallHub,
+Chariot, Civis, Email (Resend), Geocodio, GitHub, Google Address Validation, Graph Mail,
+HelpScout, Hex, Jotform Tables, PayPal, PTV, Render, ROI CRM, Shopify, SignUpGenius, Stripe,
+Tatango, User Profile, Zendesk, and Zoom. Heavier connectors are opt-in via extras:
 
 | Extra | Enables | Pulls in |
 |---|---|---|
 | `airtable` | AirtableConnector | pyairtable |
-| `sheets` | SheetsConnector, SheetsWriterConnector, ConfigManager | gspread, google-api-python-client, google-auth |
+| `sheets` | SheetsConnector, SheetsWriterConnector, DriveConnector, ConfigManager | gspread, google-api-python-client, google-auth |
 | `bigquery` | BigQueryConnector | google-cloud-bigquery, db-dtypes |
 | `openai` | OpenAIConnector | langchain, langchain-openai, pydantic |
 | `snowflake` | SnowflakeConnector | snowflake-connector-python |
+| `sftp` | SFTPConnector | paramiko |
 | `pandas` | DataFrame methods on BigQueryConnector, SnowflakeConnector | pandas |
 | `all` | everything above | |
 
@@ -1070,7 +1079,7 @@ already retries transient errors itself. Do not generalize this to a "retry 5xx"
 Per-service detail:
 
 - **Airtable**: 5 retries on 429. Note pyairtable already retries 429 internally (urllib3 `Retry`, 5 attempts), so a rate limit is normally absorbed a layer below this one
-- **OpenAI**: 5 retries on 429. The `openai` SDK under langchain also retries 429/5xx/connection errors internally (`max_retries=2`)
+- **OpenAI**: The `openai` SDK under langchain does the retrying: 429, 5xx and connection errors, `max_retries=2`, so three requests at most. Exhausted quota and billing problems also arrive as HTTP 429 and are **not** retried (0.42.0). Both raise `openai.RateLimitError`; its `.code` is `insufficient_quota` for quota
 - **Google APIs** (Sheets, Sheets Writer, BigQuery): 5 retries, matched via a predicate rather than an exception type — gspread reports status on `APIError.response.status_code` instead of raising a typed subclass. On 429 from any source, **and additionally on transient 5xx from gspread only** (see the exception above). gspread is the only client library here with no retry of its own; google-cloud-bigquery retries transient errors internally via `DEFAULT_RETRY`, and its DML methods share this decorator, which is why the 5xx allowance stops at the gspread boundary
 - **Snowflake**: 5 retries on 429, which in practice leaves very little — deliberately. `snowflake-connector-python` already retries transient network failures internally (as google-cloud-bigquery does), and a **statement timeout must never be retried**: `READER_WH` caps statements at 60s at the *warehouse* level and `PUBLIC` cannot raise it, so a query that timed out will time out again — retrying just spends three more minutes failing and makes a deterministic limit look flaky. IP-allowlist rejections, bad passwords, missing objects and read-only violations are all permanent until a human changes something
 - **Civis**: 5 retries on 429, honoring `Retry-After` plus a 2s buffer but **capped at 60s per wait** — the budget is 1000 requests per *hour*, so an exhausted quota can legitimately mean "come back in forty minutes", and sleeping that long inside a decorator looks like a hang and blows past any surrounding timeout. Bounded attempts, then the error surfaces. Reads are decorated; **writes are single-shot** — a retried `POST /runs` starts a second job run. ⚠ A 401 is *not* retried and usually means the **API key expired** (Civis caps them at 30 days), not a blip
@@ -1078,7 +1087,7 @@ Per-service detail:
 - **HelpScout**: 5 retries on 429, with auto token refresh on 401
 - **Zendesk**: 5 retries on 429, honoring the exact `Retry-After` plus a 2s buffer. The rate budget is per-*account* and shared with IT's automation, so the connector also self-throttles client-side (default 120 req/min, under the ~400/min ceiling)
 - **Zoom**: 5 retries on 429, with auto token refresh on 401
-- **Action Network**: 5 retries on 429 (4 req/s limit). Matters more here than elsewhere — many decorated methods write to a people database, so an unknown-state write is never replayed. **One exception (0.24.0):** a 502/503/504 gateway error on a GET, PUT or DELETE is retried twice (after 2s, then 5s) inside the single HTTP request. Every PUT here sets fields on an existing resource and converges on replay; POSTs (`create_person`, `add_tagging`, `send_message`, ...) are never retried on 5xx, and neither is a 500 on any method. Added after a lone Cloudflare 502 on one custom-field PUT failed roi-an-sync's nightly job
+- **Action Network**: 5 retries on 429 (4 req/s limit), with exponential backoff or `Retry-After` plus 2s if that is longer, up to 60s per wait. Matters more here than elsewhere — many decorated methods write to a people database, so an unknown-state write is never replayed. **One exception (0.24.0):** a 502/503/504 gateway error on a GET, PUT or DELETE is retried twice (after 2s, then 5s) inside the single HTTP request. Every PUT here sets fields on an existing resource and converges on replay; POSTs (`create_person`, `add_tagging`, `send_message`, ...) are never retried on 5xx, and neither is a 500 on any method. Added after a lone Cloudflare 502 on one custom-field PUT failed roi-an-sync's nightly job
 - **Action Builder**: 5 retries, handles 429 rate limits (4 req/s)
 - **Asana**: 5 retries on 429 rate limit only (1,500 req/min paid, 150 free), honoring the exact `Retry-After` duration the API specifies plus a 2s buffer. Other HTTP errors — including 402 for paid-tier features on a free workspace — surface immediately.
 - **PTV**: 5 retries on 429 only. Narrowed in 0.10.0 — it previously also retried the library's `ConnectionError`, which wraps both a genuine `requests` transport failure *and* any 4xx/5xx response, so a PTV 404 or a bad API key cost five attempts and ~30s of backoff before surfacing. A missing `PTV_API_KEY_PASSWORD` was the worst case, since `connect()` wraps `CredentialError` into `ConnectionError` too. Real transport blips no longer retry — the connector can't tell them apart from a 4xx after wrapping, so re-running a multi-state pull beats making every hard failure pay 30s first
@@ -1384,7 +1393,8 @@ Writes (require the read-write scope):
 - `list_lists()` / `get_list(id)` - Lists (queries/segments, read-only)
 - `list_messages()` / `get_message(id)` - Email messages
 - `create_message(subject, body=None, targets=None, from_email=None, reply_to=None, wrapper_id=None, **kwargs)` / `update_message(id, fields)` - Create/update a message. **Creating always produces a draft** — it shows up as an email in the AN UI but is never sent. `targets` is `[{"href": "<query-url>"}, ...]`; omitted, AN defaults to the full list — so an empty list raises `ValueError` rather than silently becoming a send to everyone. `from_email`/`reply_to` are required by AN before a message can be sent or scheduled (the AN field name for sender is the reserved word `from`, hence `from_email`). `wrapper_id` links a wrapper via `_links.osdi:wrapper`; omitted, the organizer's default wrapper applies. AN rate-limits target/wrapper changes to one POST/PUT every 30 seconds.
-- `send_message(id)` / `schedule_message(id, scheduled_start_date)` - The actual send/schedule helpers (`POST /messages/{id}/send` / `/schedule`, the latter taking an ISO-8601 UTC `scheduled_start_date`). **This is the step `create_message` does not do.** Both require the message to be in `draft` status with `total_targeted > 0` — call these only after AN has finished calculating targets (immediately after create/update, the message is briefly in a `calculating` state).
+- `wait_for_targeting(id, timeout=300, poll_interval=5)` - Poll until AN has finished calculating a message's targets, and return the message, ready to send or schedule. Reads only. Raises `TimeoutError` if it is still calculating, or `ValueError` if the targets resolved to nobody or the message is no longer a draft. Check `total_targeted` on the result before a real send
+- `send_message(id)` / `schedule_message(id, scheduled_start_date)` - The actual send/schedule helpers (`POST /messages/{id}/send` / `/schedule`). `scheduled_start_date` is a timezone-aware `datetime` or an ISO-8601 string with `Z` or an offset, converted to UTC; a time with no zone raises `ValueError`, because AN would read it as UTC. **This is the step `create_message` does not do.** Both require the message to be in `draft` status with `total_targeted > 0` — call `wait_for_targeting()` first (immediately after create/update, the message is briefly in a `calculating` state).
 - `list_wrappers()` / `get_wrapper(id)` / `create_wrapper(...)` / `update_wrapper(id, fields)` - Email wrapper templates
 - `list_custom_fields()` / `get_custom_field(id)` / `create_custom_field(name, format)` / `update_custom_field(id, fields)` - Custom field definitions (metadata)
 - `list_event_campaigns()` / `get_event_campaign(id)` / `create_event_campaign(title, ...)` / `update_event_campaign(id, fields)` - Event campaigns
@@ -1817,6 +1827,55 @@ Staff lookups against Entra ID via the Power Automate "User Profile Info to API"
 - `get_group_roster(group_email)` - Member addresses for a security group, e.g. `"st-nc@commoncause.org"`. Reads `members[].mail`; the group's own address is not included. Empty list if the group does not resolve
 - `manager_chain(upn, max_hops=8, include_self=True)` - Walk upward, feeding each `managerMail` back in as the next lookup. Each entry is a profile dict plus a `upn` key naming the address looked up. Stops at the top of the org chart (whose own lookup gives no answer) or on a cycle
 
+### AirtableWebhooksConnector
+
+Airtable's webhooks API over plain REST. A notification is only a ping; the changes come from a payload stream you pull with a cursor. Payloads are keyed by **field ID**, and a registration **expires within 7 days** unless refreshed, with no error when it does. The module docstring covers both.
+
+- `create_webhook(base_id, notification_url, table_id=None, ...)` / `refresh_webhook(base_id, webhook_id)` / `list_webhooks(base_id)` / `delete_webhook(base_id, webhook_id)` - Registrations. The MAC secret is returned once, at creation
+- `get_payloads(base_id, webhook_id, cursor=None, limit=50)` / `iter_payloads(...)` - Drain the change stream
+- `list_tables(base_id)` / `get_field_map(base_id, table_id)` - Translate field IDs to names
+- `verify_mac(secret, body, header)` (module function) - Check a notification's signature against the raw request bytes
+
+### DriveConnector
+
+File-level Google Drive access, using the same service account as the Sheets connectors (`GOOGLE_SHEETS_CREDENTIALS_PASSWORD`). Needs the `sheets` extra. Works on Shared Drives.
+
+- `find_folder(name, parent_id)` / `get_or_create_folder(name, parent_id)` / `list_folder(folder_id)` - Folders
+- `upload_file(local_path, name, folder_id)` / `update_file_content(file_id, local_path)` / `rename_file(file_id, new_name)` / `get_file(file_id)` - Files
+- `share_file(file_id, email, role="reader", notify=False)` / `list_permissions(file_id)` / `remove_permission(file_id, permission_id)` - Access
+
+### RenderConnector
+
+The platform our Flask tools run on. **Credential:** `RENDER_API_KEY_PASSWORD`, which covers the whole workspace.
+
+- `list_services()` / `find_service(name)` / `list_instances(id)` / `update_service(id, **fields)` / `create_service(...)` - Services. Creating and scaling cost money
+- `trigger_deploy(id)` / `wait_for_deploy(id, deploy_id)` / `list_deploys(id)` / `cancel_deploy(...)` / `rollback_deploy(...)` - Deploys
+- `restart_service(id)` / `suspend_service(id)` / `resume_service(id)` / `scale_service(id, n)` - Lifecycle
+- `list_events(id)` / `list_logs(...)` / `metrics(...)` / `peak_memory(id)` - Diagnosis. Only `list_events` records an out-of-memory kill
+- `list_env_vars(id)` / `set_env_var(id, key, value)` / `delete_env_var(id, key)` - Environment variables
+- `list_custom_domains(id)` / `add_custom_domain(...)` / `verify_custom_domain(...)` / `delete_custom_domain(...)` - Domains
+
+### SFTPConnector
+
+Key or password SFTP, configured by an environment prefix (`ROI_SFTP_HOST`, `ROI_SFTP_USERNAME`, `ROI_SFTP_HOST_FINGERPRINT`, `ROI_SFTP_PRIVATE_KEY_PASSWORD`, ...). Needs the `sftp` extra. An unknown host key raises, and uploads are staged and then renamed into place.
+
+- `list_dir(path=".")` / `exists(path)` / `get(remote, local)` / `put(local, remote, atomic=True, overwrite=False)` / `remove(path)`
+
+### ActBlueConnector
+
+Read-only access to ActBlue's CSV export API. One instance per entity: `ActBlueConnector("c4")` reads `ACTBLUE_C4_API_KEY_PASSWORD`, `("c3")` reads `ACTBLUE_C3_API_KEY_PASSWORD`, each `{"uuid": ..., "secret": ...}`.
+
+- `fetch_csv(csv_type, start, end)` - Request an export, wait, and return its rows. The start date is inclusive, the end exclusive
+- `request_csv(...)` / `get_csv_status(id)` / `wait_for_csv(id, timeout=600)` / `download_csv(url)` - The same steps one at a time
+
+### ChariotConnector
+
+Read access to Chariot, which collects DAF and workplace gifts and pays them out in deposits. **Credential:** `CHARIOT_API_KEY_PASSWORD`. Amounts are in **cents** (use the module's `dollars()`), and the gift date is `effective_date()`, not `created_at`.
+
+- `list_donations(start=None, end=None)` / `get_donation(id)` - Donations
+- `list_deposits(start=None, end=None)` / `get_deposit(id)` / `donations_by_deposit(...)` / `deposit_ties_out(deposit, donations)` - Deposits and their reconciliation
+- `find_organizations(ein=None)` / `list_payment_sources()` / `list_properties()` - Reference data
+
 ### ConfigManager
 
 - `get_config()` - Get all configuration
@@ -2006,7 +2065,7 @@ for conv in conversations:
 
 ## Testing
 
-The library has 1,473 unit tests covering the core modules and **every** connector — each one has a dedicated test file. The full suite runs in roughly ten seconds; every test mocks its transport, so no individual test should take measurable time.
+The unit tests cover the core modules and every connector except `AirtableWebhooksConnector` and `UserProfileConnector`, one test file each. The full suite runs in under a minute; every test mocks its transport, so no individual test should take measurable time.
 
 **Retry paths must never actually sleep.** The service decorators carry real
 exponential backoff, so a test that drives a decorated method to exhaust its retries
@@ -2076,7 +2135,7 @@ isort src/ccef_connections tests/
 mypy src/ccef_connections
 
 # Linting
-ruff check src/ccef_connections
+ruff check src tests
 ```
 
 ## Error Handling
@@ -2137,4 +2196,4 @@ For issues or questions:
 
 ## Version
 
-Current version: 0.27.0
+`ccef_connections.__version__`, which matches `version` in `pyproject.toml`. Releases are tagged `vX.Y.Z`; pin scheduled jobs to a tag.

@@ -1,6 +1,26 @@
 # CCEF Connections
 
-Reusable Python library providing unified connection management for CCEF data integrations. Connectors: Airtable, OpenAI/ChatGPT, Google Sheets, BigQuery, Snowflake, HelpScout, Zendesk, Zoom, Action Network, Action Builder, Asana, PTV, ROI CRM, Stripe, PayPal, Shopify, Geocodio, SignUpGenius, Google Address Validation, GitHub, Hex, Civis Platform, Email (Resend), Graph Mail (send as a CC mailbox), Tatango (SMS), User Profile (Entra staff lookup via Power Automate). Uses Civis-compatible {CREDENTIAL_NAME}_PASSWORD env var pattern.
+Reusable Python library providing unified connection management for CCEF data integrations. Connectors: Airtable (records, and webhooks separately), OpenAI/ChatGPT, Google Sheets (read, and a separate writer), Google Drive, BigQuery, Snowflake, HelpScout, Zendesk, Zoom, Action Network, Action Builder, Asana, CallHub, PTV, ROI CRM, ActBlue, Chariot, Stripe, PayPal, Shopify, Jotform Tables, Geocodio, SignUpGenius, Google Address Validation, GitHub, Hex, Civis Platform, Render, SFTP, Email (Resend), Graph Mail (send as a CC mailbox), Tatango (SMS), User Profile (Entra staff lookup via Power Automate). `_LAZY_IMPORTS` in `src/ccef_connections/__init__.py` is the authoritative list. Uses Civis-compatible {CREDENTIAL_NAME}_PASSWORD env var pattern.
+
+## Tests, lint and releases
+
+There is no project venv; the suite runs on the system Python 3.12, which has the package
+installed editable with every extra but Snowflake:
+
+```bash
+python -m pytest -q                # about 15-30 seconds, every transport mocked
+python -m ruff check src tests     # clean as of 0.42.0; keep it that way
+```
+
+**Some Civis jobs install this library unpinned from `master`, so a merge is a deploy.**
+Keep changes backward compatible. A release is: `version` in `pyproject.toml` **and**
+`__version__` in `src/ccef_connections/__init__.py`, a commit whose subject starts with the
+version, and a pushed `vX.Y.Z` tag on `master` after the merge. There is no changelog file;
+the commit message is the record. Contributors' PRs tend to bump only one of the two, and
+several versions shipped untagged, so check both and `git tag` before pinning anything.
+
+A new connector goes in both `_LAZY_IMPORTS` maps (top level and `connectors/`) and in the
+README; `test_core.py::TestLazyImportRegistration` fails if a map is missed.
 
 ## Civis connector — the platform we run *on*
 
@@ -77,8 +97,10 @@ else's script fails that way.
 
 ## Retry predicates: 429 only
 
-Every service retry decorator in `core/retry.py` retries rate limiting (429) and
-nothing else — no exceptions, as of 0.10.0. **Never put bare `Exception` in a retry
+Every service retry decorator in `core/retry.py` retries rate limiting (429). Two bounded
+exceptions exist, each argued in a comment where it lives: transient 5xx from **gspread**
+(0.13.0), and 502/503/504 on Action Network GET/PUT/DELETE, retried per request in the
+connector (0.24.0). Don't generalize either. **Never put bare `Exception` in a retry
 predicate** — it silently retries auth failures, 404s, non-idempotent writes, and bugs
 in our own code, and because `reraise=True` still surfaces the right exception the only
 symptom is unexplained slowness. Six decorators carried it until 2026-08-20; the suite
@@ -88,6 +110,14 @@ was spending tens of minutes in `time.sleep` and still passing.
 network failures", but the `requests`-based connectors wrap BOTH a genuine transport
 failure and any 4xx/5xx response in that one class, so retrying it means retrying 404s
 and bad credentials. That's what PTV did until 0.10.0.
+
+**OpenAI is the odd one.** The `openai` SDK does the retrying, not our decorator:
+`openai.RateLimitError` is not our `RateLimitError`, so `retry_openai_operation` never
+fires. OpenAI also reports exhausted quota and billing problems as HTTP 429, and the SDK
+retried those too (three requests per call, bounded, not forever). Since 0.42.0 a response
+hook in `connectors/openai.py` makes them fail on the first response, for any model from
+`get_chat_model()`. The caller still sees `openai.RateLimitError`; check `.code` to tell
+quota from rate.
 
 Full rationale in the header comment of `core/retry.py`. Tests that exercise a decorated
 retry path must patch `tenacity.nap.time.sleep`; `pytest-timeout` caps every test at 10s
@@ -200,18 +230,26 @@ before routing it through a shared `_request`.
 
 Both helpers require the message to already be `draft` with `total_targeted >
 0`; call them only after targeting has finished computing (right after
-create/update it's briefly `calculating`), or the call fails. There is no
-`wait_for_targeting()` helper yet, so every calling project hand-rolls its own
-poll loop — that's the right thing to build here rather than in each project.
+create/update it's briefly `calculating`), or the call fails.
+**`wait_for_targeting(id, timeout=300)`** (0.42.0) does that wait. It returns the
+draft, and raises if the targets resolved to nobody, the message is no longer a
+draft, or time runs out. Check `total_targeted` on what it returns before a real
+send.
+
+`schedule_message()` takes a timezone-aware `datetime` or an ISO string with `Z`
+or an offset, and raises `ValueError` on a time with no zone (0.42.0): AN reads
+the value as UTC, so a naive local time would send hours early.
+
 `from_email`/`reply_to` are required by AN before either helper will accept the
 message — the AN field name for sender is the reserved word `from`, hence the
 `_email` suffix instead of a bare kwarg. AN rate-limits target/wrapper changes
-to one POST/PUT every 30 seconds, and the retry decorator still ignores the
-`Retry-After` that `_request` already parses (Asana honors it; AN does not).
+to one POST/PUT every 30 seconds; the retry decorator waits out `Retry-After`
+when it is longer than its own backoff, up to 60s (0.42.0).
 
-**The live send path is unverified.** As of the v0.16.0 tag nobody had put a
-real message through `send_message()` against a live AN account — Rob cut the
-tag knowing that. Verify against a sandbox list before pointing a production
+**The live send path is unverified.** No real message is known to have gone
+through `send_message()` or `schedule_message()` against a live AN account, and
+`wait_for_targeting()` is built from AN's docs, not a live message. Rob cut
+v0.16.0 knowing that, and the smoke test is his. Verify against a sandbox list before pointing a production
 Civis job at it.
 
 ## PII / Data Handling

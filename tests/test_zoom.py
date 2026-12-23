@@ -9,8 +9,6 @@ import pytest
 import requests
 
 from ccef_connections.connectors.zoom import (
-    ZOOM_API_BASE,
-    ZOOM_TOKEN_URL,
     ZoomConnector,
 )
 from ccef_connections.exceptions import (
@@ -394,7 +392,7 @@ class TestGetUser:
             200, {"id": "xyz", "email": "other@example.com"}
         )
 
-        result = connected_connector.get_user("xyz")
+        connected_connector.get_user("xyz")
 
         assert "/users/xyz" in mock_request.call_args[0][1]
 
