@@ -892,7 +892,7 @@ class TestContactInfo:
                 "items": [
                     {
                         "phone_id": "8913164",
-                        "phone_number": "2025551234",
+                        "phone_number": "2025550123",
                         "phone_type_code": "HOME1",
                         "phone_type": "Primary Home",
                         "ok_to_use": "Y",
@@ -906,19 +906,19 @@ class TestContactInfo:
         result = connected_connector.list_phones(12345)
 
         assert len(result) == 1
-        assert result[0]["phone_number"] == "2025551234"
+        assert result[0]["phone_number"] == "2025550123"
         assert result[0]["phone_type_code"] == "HOME1"
         assert "/donors/12345/phones/" in mock_request.call_args[0][1]
 
     @patch("ccef_connections.connectors.roi_crm.requests.request")
     def test_create_phone(self, mock_request, connected_connector):
         mock_request.return_value = _make_response(
-            201, {"phone_id": 5501, "phone_number": "7813968787"}
+            201, {"phone_id": 5501, "phone_number": "20255501247"}
         )
 
         result = connected_connector.create_phone(
-            82720199,
-            phone_number="7813968787",
+            12345,
+            phone_number="20255501247",
             phone_type_code="CELL_1",
             ok_to_use="Y",
             bad_phone_number="N",
@@ -927,9 +927,9 @@ class TestContactInfo:
 
         assert result["phone_id"] == 5501
         assert mock_request.call_args[0][0] == "POST"
-        assert "/donors/82720199/phones/" in mock_request.call_args[0][1]
+        assert "/donors/12345/phones/" in mock_request.call_args[0][1]
         body = mock_request.call_args.kwargs["json"]
-        assert body["phone_number"] == "7813968787"
+        assert body["phone_number"] == "20255501247"
         assert body["phone_type_code"] == "CELL_1"
         assert body["origination_vendor"] == "MY_VENDOR_CODE"
 
@@ -939,7 +939,7 @@ class TestContactInfo:
         mock_request.return_value = _make_response(204)
 
         result = connected_connector.create_phone(
-            82720199, phone_number="7813968787", phone_type_code="CELL_1"
+            12345, phone_number="20255501247", phone_type_code="CELL_1"
         )
 
         assert result == {}
@@ -953,7 +953,7 @@ class TestContactInfo:
 
         with pytest.raises(ConnectionError):
             connected_connector.create_phone(
-                82720199, phone_number="781396878", phone_type_code="NOPE"
+                12345, phone_number="2025550124", phone_type_code="NOPE"
             )
 
         assert mock_request.call_count == 1
