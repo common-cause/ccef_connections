@@ -5,6 +5,8 @@ This module defines a hierarchy of exceptions used throughout the library
 to provide clear, actionable error messages for connection failures.
 """
 
+from typing import Optional
+
 
 class CCEFConnectionError(Exception):
     """Base exception for all CCEF connection errors."""
@@ -19,9 +21,17 @@ class CredentialError(CCEFConnectionError):
 
 
 class ConnectionError(CCEFConnectionError):
-    """Raised when a connection cannot be established."""
+    """Raised when a request fails in transport or the API answers with an error status.
 
-    pass
+    ``status_code`` is the HTTP status when the API answered, and None when it did not
+    (timeout, reset connection) or the connector does not set it. Test it rather than
+    searching the message: a transport error's message contains the request URL, and an
+    id in that URL can contain "404".
+    """
+
+    def __init__(self, *args: object, status_code: Optional[int] = None) -> None:
+        super().__init__(*args)
+        self.status_code = status_code
 
 
 class AuthenticationError(CCEFConnectionError):

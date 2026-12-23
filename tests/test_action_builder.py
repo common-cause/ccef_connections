@@ -625,6 +625,33 @@ class TestTaggings:
         )
 
 
+    @patch("ccef_connections.connectors.action_builder.requests.request")
+    def test_delete_tagging_already_gone(self, mock_req, connected):
+        mock_req.return_value = _make_response(404)
+        assert connected.delete_tagging(CAMPAIGN_ID, TAG_ID, TAGGING_ID) == "404"
+
+    @patch("ccef_connections.connectors.action_builder.requests.request")
+    def test_delete_tagging_timeout_with_404_in_the_url_raises(self, mock_req, connected):
+        """A transport error's message contains the URL, and an id can contain '404'."""
+        tagging_id = "7f404c1e-0000-4000-8000-000000000001"
+        mock_req.side_effect = lambda method, url, **kw: (_ for _ in ()).throw(
+            requests.ConnectionError(f"Max retries exceeded with url: {url}")
+        )
+        with pytest.raises(ConnectionError) as err:
+            connected.delete_tagging(CAMPAIGN_ID, TAG_ID, tagging_id)
+        assert "404" in str(err.value)
+        assert err.value.status_code is None
+
+    @patch("ccef_connections.connectors.action_builder.requests.request")
+    def test_delete_tagging_server_error_mentioning_404_raises(self, mock_req, connected):
+        resp = _make_response(500)
+        resp.text = "upstream returned 404"
+        mock_req.return_value = resp
+        with pytest.raises(ConnectionError) as err:
+            connected.delete_tagging(CAMPAIGN_ID, TAG_ID, TAGGING_ID)
+        assert err.value.status_code == 500
+
+
 # ==========================================================================
 # Connections
 # ==========================================================================
