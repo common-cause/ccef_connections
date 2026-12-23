@@ -1,9 +1,4 @@
-"""
-Google Sheets connector for CCEF connections library.
-
-This module provides READ-ONLY access to Google Sheets for configuration
-management and data retrieval using service account authentication.
-"""
+"""Read-only Google Sheets connector, using a service account."""
 
 import logging
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence
@@ -20,11 +15,10 @@ logger = logging.getLogger(__name__)
 
 
 class SheetsWorkbook(NamedTuple):
-    """One spreadsheet read in two requests: its properties, its full tab list,
-    and the values of the tabs that were asked for.
+    """What get_workbook() returns.
 
-    `tab_names` is every tab in the file, not just the ones read -- it is what
-    lets a caller detect a tab that was added or renamed without reading it.
+    `tab_names` is every tab in the file, not just the ones read, so a caller
+    can detect a tab that was added or renamed. `values` maps tab name to rows.
     """
 
     spreadsheet_id: str
@@ -36,50 +30,41 @@ class SheetsWorkbook(NamedTuple):
 
 class SheetsConnector(BaseConnection):
     """
-    Google Sheets connector with service account authentication.
+    Read-only Google Sheets access. Use SheetsWriterConnector to write.
 
-    This connector provides READ-ONLY access to Google Sheets for reading
-    configuration data and other information. It uses service account
-    credentials for authentication.
+    Reads the service account JSON from GOOGLE_SHEETS_CREDENTIALS_PASSWORD.
+    Methods connect on first use.
 
     Examples:
-        >>> connector = SheetsConnector()
-        >>> data = connector.get_range('SPREADSHEET_ID', 'Sheet1!A1:B10')
-        >>>
-        >>> # Or use as context manager
         >>> with SheetsConnector() as conn:
+        ...     data = conn.get_range('SPREADSHEET_ID', 'Sheet1!A1:B10')
         ...     worksheet = conn.get_worksheet('SPREADSHEET_ID', 'Config')
-        ...     values = worksheet.get_all_values()
     """
 
-    # Google Sheets API scopes
     SCOPES = [
         "https://www.googleapis.com/auth/spreadsheets.readonly",
         "https://www.googleapis.com/auth/drive.readonly",
     ]
 
     def __init__(self) -> None:
-        """Initialize the Google Sheets connector."""
         super().__init__()
         self._credentials: Optional[Credentials] = None
 
     def connect(self) -> None:
         """
-        Establish connection to Google Sheets using service account credentials.
+        Build the gspread client from the service account credentials.
 
         Raises:
-            CredentialError: If Google Sheets credentials are missing or invalid
-            ConnectionError: If connection fails
+            CredentialError: If the credentials are missing or invalid
+            ConnectionError: If anything else fails
         """
         try:
             creds_dict = self._credential_manager.get_google_sheets_credentials()
 
-            # Create credentials from service account info
             self._credentials = Credentials.from_service_account_info(
                 creds_dict, scopes=self.SCOPES
             )
 
-            # Create gspread client
             self._client = gspread.authorize(self._credentials)
             self._is_connected = True
             logger.info("Successfully connected to Google Sheets")
@@ -98,32 +83,19 @@ class SheetsConnector(BaseConnection):
         logger.debug("Disconnected from Google Sheets")
 
     def health_check(self) -> bool:
-        """
-        Check if the Google Sheets connection is healthy.
-
-        Returns:
-            True if connected and client exists, False otherwise
-        """
+        """Whether a client exists. Makes no API call."""
         return self._is_connected and self._client is not None
 
     @retry_google_operation
     def get_spreadsheet(self, spreadsheet_id: str) -> Any:
         """
-        Get a spreadsheet by ID.
-
-        Args:
-            spreadsheet_id: The Google Sheets spreadsheet ID
+        Open a spreadsheet by ID.
 
         Returns:
             gspread.Spreadsheet instance
 
         Raises:
-            ConnectionError: If not connected
-
-        Examples:
-            >>> connector = SheetsConnector()
-            >>> sheet = connector.get_spreadsheet('1ABC...')
-            >>> print(sheet.title)
+            ConnectionError: If a connection cannot be made
         """
         if not self._is_connected or self._client is None:
             self.connect()
@@ -137,19 +109,10 @@ class SheetsConnector(BaseConnection):
     @retry_google_operation
     def get_worksheet(self, spreadsheet_id: str, worksheet_name: str) -> Any:
         """
-        Get a worksheet by spreadsheet ID and worksheet name.
-
-        Args:
-            spreadsheet_id: The Google Sheets spreadsheet ID
-            worksheet_name: The worksheet name
+        Open one worksheet (tab) by its title.
 
         Returns:
             gspread.Worksheet instance
-
-        Examples:
-            >>> connector = SheetsConnector()
-            >>> worksheet = connector.get_worksheet('1ABC...', 'Config')
-            >>> values = worksheet.get_all_values()
         """
         spreadsheet = self.get_spreadsheet(spreadsheet_id)
         logger.debug(f"Getting worksheet: {worksheet_name}")
@@ -160,20 +123,14 @@ class SheetsConnector(BaseConnection):
         self, spreadsheet_id: str, range_name: str
     ) -> List[List[Any]]:
         """
-        Get values from a specific range in A1 notation.
+        Get the values of a range.
 
         Args:
             spreadsheet_id: The Google Sheets spreadsheet ID
             range_name: Range in A1 notation (e.g., 'Sheet1!A1:B10')
 
         Returns:
-            List of lists containing cell values
-
-        Examples:
-            >>> connector = SheetsConnector()
-            >>> data = connector.get_range('1ABC...', 'Config!A1:D100')
-            >>> for row in data:
-            ...     print(row)
+            List of rows. Rows are not padded: Sheets drops trailing empty cells.
         """
         spreadsheet = self.get_spreadsheet(spreadsheet_id)
         logger.debug(f"Getting range: {range_name}")
@@ -184,18 +141,10 @@ class SheetsConnector(BaseConnection):
         self, spreadsheet_id: str, worksheet_name: str
     ) -> List[List[Any]]:
         """
-        Get all values from a worksheet.
+        Get every row of a worksheet, padded to equal length.
 
-        Args:
-            spreadsheet_id: The Google Sheets spreadsheet ID
-            worksheet_name: The worksheet name
-
-        Returns:
-            List of lists containing all cell values
-
-        Examples:
-            >>> connector = SheetsConnector()
-            >>> data = connector.get_all_values('1ABC...', 'Config')
+        To read several tabs of one file, use get_tabs_values(): this costs
+        three Sheets requests per tab.
         """
         worksheet = self.get_worksheet(spreadsheet_id, worksheet_name)
         logger.debug(f"Getting all values from worksheet: {worksheet_name}")
@@ -209,40 +158,32 @@ class SheetsConnector(BaseConnection):
         missing_ok: bool = False,
     ) -> SheetsWorkbook:
         """
-        Read one spreadsheet -- properties, tab list and tab values -- in THREE
+        Read a spreadsheet's properties, tab list and tab values in three
         Sheets requests, however many tabs are wanted.
 
-        This is the method to reach for when a job reads several tabs of a file
-        and also records what it saw (title, time zone, the full tab list).
-        Assembling the same picture from get_spreadsheet() + worksheets() +
-        get_all_values() per tab costs 2 + 3N requests against a 60/minute
-        ceiling; this costs 3 flat. See get_tabs_values() for the values-only
-        form and the read-budget rationale.
+        Use this, or get_tabs_values() for the values alone, when a job reads
+        several tabs. get_all_values() costs three requests per tab, and Sheets
+        allows 60 reads per minute per user. The user is the service account,
+        so every job running as it shares that quota.
 
-        Three and not two because gspread's open_by_key fetches the file's
-        metadata and keeps only `properties`, discarding the sheets array -- so
-        the tab list costs a second fetch no matter what. That is the floor for
-        anything built on gspread's Spreadsheet object.
-
-        `timezone` is the file's own setting, which is NOT always the zone its
-        timestamps are written in -- an integration can write local wall-clock
-        times into a file still set to GMT. Callers that parse dates should let
-        a per-source override win over this.
+        `timezone` is the file's own setting. It is not always the zone its
+        timestamps are written in: an integration can write local times into a
+        file still set to GMT. Let a per-source override win when parsing dates.
 
         Args:
             spreadsheet_id: The Google Sheets spreadsheet ID
             worksheet_names: Worksheet titles to read; None reads every tab
             missing_ok: If True, a requested tab that does not exist is omitted
-                from `values` instead of raising. It is still absent from
-                `tab_names` only if it genuinely isn't in the file.
+                from `values` instead of raising
 
         Returns:
-            SheetsWorkbook(spreadsheet_id, title, timezone, tab_names, values)
+            SheetsWorkbook(spreadsheet_id, title, timezone, tab_names, values).
+            Rows are padded as in get_all_values(); an empty tab is [].
 
         Raises:
             ValueError: If a requested worksheet does not exist (unless missing_ok)
-            ConnectionError: If not connected, or if Sheets returns a response
-                that cannot be mapped back to the requested tabs
+            ConnectionError: If a connection cannot be made, or if Sheets returns
+                a different number of ranges than were requested
 
         Examples:
             >>> connector = SheetsConnector()
@@ -251,9 +192,9 @@ class SheetsConnector(BaseConnection):
         """
         spreadsheet = self.get_spreadsheet(spreadsheet_id)
 
-        # The one metadata request. Titles come from here rather than being
-        # trusted, so a typo fails loudly instead of as an opaque API 400 on a
-        # range, and so a caller can ask for "every tab".
+        # A second metadata request: open_by_key fetched the metadata but gspread
+        # keeps only its properties. Checking titles here makes a typo fail with
+        # a clear message instead of an opaque API 400 on a range.
         existing = [ws.title for ws in spreadsheet.worksheets()]
         wanted = list(existing if worksheet_names is None else worksheet_names)
 
@@ -265,8 +206,7 @@ class SheetsConnector(BaseConnection):
             )
         wanted = [name for name in wanted if name in existing]
 
-        # title/timezone are free here: gspread's Spreadsheet.__init__ has
-        # already fetched the file's properties.
+        # title and timezone cost nothing: open_by_key already fetched them.
         values = self._batch_get(spreadsheet, wanted) if wanted else {}
         return SheetsWorkbook(
             spreadsheet_id=spreadsheet_id,
@@ -279,11 +219,10 @@ class SheetsConnector(BaseConnection):
     def _batch_get(
         self, spreadsheet: Any, worksheet_names: Sequence[str]
     ) -> Dict[str, List[List[Any]]]:
-        """One values:batchGet for `worksheet_names`, padded like
-        get_all_values(). Titles must already be known to exist."""
-        # absolute_range_name quotes the title and doubles any internal single
-        # quote. A bare title breaks A1 notation on anything with a space in it,
-        # which is most real tabs ('Week 2', 'Los Angeles', 'Form Responses 1').
+        """One values:batchGet for `worksheet_names`, which must all exist.
+        Rows are padded as in get_all_values()."""
+        # absolute_range_name quotes the title, which A1 notation needs for any
+        # title containing a space, and doubles any single quote inside it.
         ranges = [absolute_range_name(name) for name in worksheet_names]
         logger.debug(
             f"Batch-getting {len(ranges)} worksheet(s) from {spreadsheet.id}"
@@ -291,9 +230,8 @@ class SheetsConnector(BaseConnection):
         response = spreadsheet.values_batch_get(ranges)
         value_ranges = response.get("valueRanges", [])
 
-        # The API answers in request order, so zip is the mapping. Guard the
-        # length anyway: a short response would otherwise shift every tab's
-        # values onto the wrong name, which no caller could detect.
+        # The API answers in request order. A short response would put values
+        # under the wrong tab name, which no caller could detect.
         if len(value_ranges) != len(worksheet_names):
             raise ConnectionError(
                 f"Sheets returned {len(value_ranges)} range(s) for "
@@ -304,8 +242,7 @@ class SheetsConnector(BaseConnection):
         result: Dict[str, List[List[Any]]] = {}
         for name, value_range in zip(worksheet_names, value_ranges):
             values = value_range.get("values", [])
-            # fill_gaps([]) returns [[]], not [] -- an empty tab would arrive as
-            # one blank row and a caller counting rows would see 1.
+            # fill_gaps([]) returns [[]], which a caller would count as one row.
             result[name] = fill_gaps(values) if values else []
         return result
 
@@ -316,28 +253,12 @@ class SheetsConnector(BaseConnection):
         missing_ok: bool = False,
     ) -> Dict[str, List[List[Any]]]:
         """
-        Get all values from SEVERAL worksheets of one spreadsheet in two requests.
+        Get all values from several worksheets of one spreadsheet, in three
+        Sheets requests however many tabs are read.
 
-        The values-only form of get_workbook(); use that one if you also want
-        the file's title, time zone or full tab list, so you don't pay for the
-        metadata twice.
-
-        Reading N tabs with get_all_values() costs 3N Sheets requests, because
-        gspread caches no metadata: both get_worksheet() and the Worksheet
-        lookup inside it issue their own spreadsheets.get, and then the values
-        read is a third. This method spends two metadata requests (opening the
-        file, then resolving its tab list) plus ONE values:batchGet for every
-        range, so the cost is 3 per FILE however many tabs are read.
-
-        That matters because the Sheets read quota is 60 requests per MINUTE per
-        USER, and "user" is the service account -- one bucket shared by every job
-        running as it. A job looping over tabs reaches the ceiling at about 20
-        tabs and the symptom is a 429 on an unrelated job (see ep-syncs'
-        misc_jobs/sheet_volunteer_intake.py, which hit it on 2026-10-27).
-
-        Values are padded to a rectangle, exactly as get_all_values() does
-        (gspread's own fill_gaps, widest-row semantics), so this is a drop-in
-        replacement for calling it per tab. A tab that is empty comes back as [].
+        This is get_workbook() returning only the values. Call that instead if
+        you also want the title, time zone or tab list, and see it for the
+        read quota that makes this better than get_all_values() per tab.
 
         Args:
             spreadsheet_id: The Google Sheets spreadsheet ID
@@ -346,17 +267,12 @@ class SheetsConnector(BaseConnection):
                 from the result instead of raising
 
         Returns:
-            Dict of worksheet name -> list of row lists, in the order requested
+            Dict of worksheet name -> list of rows, in the order requested.
+            Rows are padded as in get_all_values(); an empty tab is [].
 
         Raises:
             ValueError: If a requested worksheet does not exist (unless missing_ok)
-            ConnectionError: If not connected
-
-        Examples:
-            >>> connector = SheetsConnector()
-            >>> tabs = connector.get_tabs_values('1ABC...', ['Week 2', 'Week 3'])
-            >>> for name, rows in tabs.items():
-            ...     print(name, len(rows))
+            ConnectionError: As for get_workbook()
         """
         return self.get_workbook(
             spreadsheet_id, worksheet_names, missing_ok=missing_ok
@@ -367,24 +283,17 @@ class SheetsConnector(BaseConnection):
         self, spreadsheet_id: str, range_name: str, header_row: int = 0
     ) -> List[Dict[str, Any]]:
         """
-        Get values from a range as a list of dictionaries.
-
-        Uses the specified row (default: first row) as headers and returns
-        each subsequent row as a dictionary with those headers as keys.
+        Get a range as a list of dictionaries keyed by its header row.
 
         Args:
             spreadsheet_id: The Google Sheets spreadsheet ID
             range_name: Range in A1 notation
-            header_row: Index of the header row (default: 0)
+            header_row: Index of the header row within the range (default: 0).
+                Rows above it are ignored.
 
         Returns:
-            List of dictionaries
-
-        Examples:
-            >>> connector = SheetsConnector()
-            >>> config = connector.get_range_as_dicts('1ABC...', 'Config!A1:D100')
-            >>> for item in config:
-            ...     print(item['Section'], item['Key'], item['Value'])
+            One dict per row below the header. Cells missing from a short row
+            are "".
         """
         data = self.get_range(spreadsheet_id, range_name)
 
@@ -395,7 +304,6 @@ class SheetsConnector(BaseConnection):
         result = []
 
         for row in data[header_row + 1:]:
-            # Pad row with empty strings if it's shorter than headers
             padded_row = row + [""] * (len(headers) - len(row))
             result.append(dict(zip(headers, padded_row)))
 
@@ -407,19 +315,9 @@ class SheetsConnector(BaseConnection):
         self, spreadsheet_id: str, worksheet_name: str, header_row: int = 0
     ) -> List[Dict[str, Any]]:
         """
-        Get all values from a worksheet as a list of dictionaries.
+        Get a whole worksheet as a list of dictionaries.
 
-        Args:
-            spreadsheet_id: The Google Sheets spreadsheet ID
-            worksheet_name: The worksheet name
-            header_row: Index of the header row (default: 0)
-
-        Returns:
-            List of dictionaries
-
-        Examples:
-            >>> connector = SheetsConnector()
-            >>> config = connector.get_worksheet_as_dicts('1ABC...', 'Config')
+        Arguments and result are as in get_range_as_dicts().
         """
         data = self.get_all_values(spreadsheet_id, worksheet_name)
 
@@ -430,7 +328,6 @@ class SheetsConnector(BaseConnection):
         result = []
 
         for row in data[header_row + 1:]:
-            # Pad row with empty strings if it's shorter than headers
             padded_row = row + [""] * (len(headers) - len(row))
             result.append(dict(zip(headers, padded_row)))
 

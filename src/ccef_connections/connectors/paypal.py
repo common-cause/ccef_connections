@@ -1,35 +1,28 @@
 """
-PayPal connector for CCEF connections library.
+PayPal connector: read access to the Transaction Search API
+(``/v1/reporting/transactions``), using only ``requests``.
 
-Read access to the PayPal **Transaction Search** API (``/v1/reporting/transactions``),
-using direct HTTP via the requests library — no PayPal SDK, so this connector needs
-only the base install. Ported from financial-reconciliation's ``paypal_source.py``
-(October 2026), which was always meant to land here.
+**The C3 PayPal money is DAF disbursements, like Chariot**, not individual gifts like
+ActBlue or Stripe. The donor and the designation are NOT in this API; they are only in
+the sponsor's grant report. The fields that look like they would help:
 
-⚠ **The C3 PayPal money is DAF disbursements, structurally like Chariot** — not like
-ActBlue or Stripe. Verified against August 2026:
-
-    payer_info.payer_name            always "Paypal Inc." / "PayPal Giving Fund" — never the donor
+    payer_info.payer_name            always "Paypal Inc." / "PayPal Giving Fund", never the donor
     payer_info.account_id            always the aggregator, not a donor
-    transaction_info.transaction_subject   "<Sponsor> has sent you money" — the DAF sponsor
+    transaction_info.transaction_subject   "<Sponsor> has sent you money": the DAF sponsor
     transaction_info.custom_field    a grant reference that appears nowhere in ROI
 
-The individual donor and the designation are NOT in this API; they are only in the
-sponsor's grant report.
+API behaviour:
 
-⚠ **Transaction Search must be enabled on the app**, or the token still issues and the
-endpoint returns ``403 NOT_AUTHORIZED``. Enabling it takes a few minutes to propagate;
-the scope then appears on the next token request. :meth:`connect` checks the scope.
-
-⚠ **Requests cap at a 31-day window**, so :meth:`transactions` chunks and pages.
-
-⚠ **A chunk that STARTS in the future is a hard error** ("Data for the given start date
-is not available"), so the end of a window is clamped to today (UTC). An end slightly in
-the future is accepted; only the start is rejected.
-
-⚠ **Timestamps are UTC.** A grant taken on the evening of 23 June Eastern is stamped
-24 June. :func:`as_date` is the UTC date; callers reporting in Eastern must convert
-:func:`as_datetime` themselves.
+- **Transaction Search must be enabled on the app.** Without it a token still issues and
+  the endpoint returns ``403 NOT_AUTHORIZED``. Enabling it takes a few minutes to reach
+  new tokens. :meth:`PayPalConnector.connect` checks for it.
+- **A request covers at most 31 days**, so :meth:`PayPalConnector.transactions` splits
+  the range and follows pages.
+- **A window that STARTS in the future is an error** ("Data for the given start date is
+  not available"), so ranges are cut off at today (UTC).
+- **Timestamps are UTC.** A grant taken on the evening of 23 June Eastern is stamped
+  24 June. :func:`as_date` is the UTC date; to report in Eastern, convert
+  :func:`as_datetime`.
 """
 
 import logging
@@ -54,16 +47,16 @@ SEARCH_SCOPE = "https://uri.paypal.com/services/reporting/search/read"
 MAX_WINDOW_DAYS = 31
 PAGE_SIZE = 500
 
-# T0001 is a MassPay payment — the shape every PayPal Giving Fund / DAF grant arrives in.
+# T0001 is a MassPay payment, which is how every PayPal Giving Fund / DAF grant arrives.
 # T0000 is a general PayPal-to-PayPal payment: money into the same balance, not a grant.
 # T0400 is PayPal moving the balance to the bank.
 EVENT_PAYMENT = "T0001"
 EVENT_GENERAL_PAYMENT = "T0000"
 EVENT_WITHDRAWAL = "T0400"
 
-# ⚠ Every code that puts money INTO the balance. A bank reconciliation needs this: a
-# withdrawal is the sum of everything that arrived before it, whatever its shape. A
-# grants match wants EVENT_PAYMENT alone — a general payment is not a grant.
+# Every code that puts money INTO the balance. Use this for a bank reconciliation, since a
+# withdrawal pays out everything that arrived before it. To match grants, use
+# EVENT_PAYMENT alone.
 EVENT_MONEY_IN = (EVENT_PAYMENT, EVENT_GENERAL_PAYMENT)
 
 STATUS_WORDS = {"S": "Success", "P": "Pending", "V": "Reversed", "D": "Denied"}
@@ -71,7 +64,7 @@ STATUS_WORDS = {"S": "Success", "P": "Pending", "V": "Reversed", "D": "Denied"}
 DateLike = Union[date, datetime, str]
 
 
-# ── Transaction helpers (pure; no connection needed) ─────────────────────
+# Transaction helpers: pure functions, no connection needed.
 
 def amount(block: Optional[Dict[str, Any]]) -> float:
     """A PayPal money block (``{"currency_code", "value"}``) as a float; absent -> 0.0."""
@@ -89,13 +82,13 @@ def event_code(txn: Dict[str, Any]) -> str:
 
 
 def as_datetime(txn: Dict[str, Any]) -> datetime:
-    """The transaction's initiation instant, timezone-aware (UTC). See the module note."""
+    """The transaction's initiation time, timezone-aware (UTC)."""
     s = info(txn).get("transaction_initiation_date") or ""
     return datetime.fromisoformat(s.replace("Z", "+00:00").replace("+0000", "+00:00"))
 
 
 def as_date(txn: Dict[str, Any]) -> date:
-    """The transaction's initiation date in **UTC**. See :func:`as_datetime` first."""
+    """The transaction's initiation date in **UTC**, which can be a day after Eastern's."""
     return date.fromisoformat((info(txn).get("transaction_initiation_date") or "")[:10])
 
 
@@ -136,12 +129,11 @@ def next_withdrawal(txn: Dict[str, Any],
                     wds: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """The withdrawal that pays this payment out: the first one AFTER it.
 
-    ⚠ A derivation, not a field — PayPal has no disbursement column. Verified on July
-    2026 C3, where all 11 withdrawals tie to the cent. ⚠ Compared on the timestamp: a
-    withdrawal earlier the same day can not pay out a payment taken later that day.
-    None means no payout yet — money still in transit.
+    This is worked out, not read: PayPal has no disbursement field. It compares full
+    timestamps, because a withdrawal can't pay out a payment taken later the same day.
+    None means the money has not been paid out yet.
 
-    ``wds`` must be sorted oldest first (:func:`withdrawals` does that).
+    ``wds`` must be sorted oldest first, as :func:`withdrawals` returns them.
     """
     at = as_datetime(txn)
     for w in wds:
@@ -165,7 +157,7 @@ def _as_day(value: DateLike) -> date:
 
 
 def chunks(lo: date, hi: date) -> List[Tuple[date, date]]:
-    """[lo, hi] split into pieces of at most MAX_WINDOW_DAYS, because the API refuses wider."""
+    """[lo, hi] split into pieces of at most MAX_WINDOW_DAYS, both ends inclusive."""
     out, start = [], lo
     while start <= hi:
         end = min(start + timedelta(days=MAX_WINDOW_DAYS - 1), hi)
@@ -176,14 +168,14 @@ def chunks(lo: date, hi: date) -> List[Tuple[date, date]]:
 
 class PayPalConnector(BaseConnection):
     """
-    PayPal connector for reconciliation-grade read access to Transaction Search.
+    PayPal connector for reading Transaction Search.
 
-    **Credential**::
+    **Credential**: the REST app's Client ID and Secret::
 
         PAYPAL_API_KEY_PASSWORD={"client_id":"...","secret":"..."}
 
-    The REST app's Client ID and Secret (client-credentials OAuth). One credential is
-    one PayPal account; CCEF's is the C3 account.
+    One credential is one PayPal account; CCEF's is the C3 account. Call :meth:`connect`
+    before reading: methods do not connect on their own.
 
     Examples:
         >>> pp = PayPalConnector()
@@ -211,15 +203,14 @@ class PayPalConnector(BaseConnection):
         self._token_expires: float = 0.0
         self.scopes: List[str] = []
 
-    # ── Connection lifecycle ──────────────────────────────────────────
-
     def connect(self) -> None:
         """
         Load the credential and get an access token.
 
         Raises:
+            CredentialError: If the credential is missing or malformed
             AuthenticationError: If PayPal rejects the credential, or the app lacks
-                the Transaction Search scope (every search would 403).
+                the Transaction Search scope
             ConnectionError: If PayPal is unreachable
         """
         self._creds = self._credential_manager.get_paypal_credentials(self._credential_name)
@@ -249,8 +240,6 @@ class PayPalConnector(BaseConnection):
             logger.warning("PayPal health check failed: %s", exc)
             return False
 
-    # ── Plumbing ──────────────────────────────────────────────────────
-
     def _refresh_token(self) -> None:
         if not self._creds:
             raise AuthenticationError("PayPal connector is not connected — call connect() first.")
@@ -276,7 +265,7 @@ class PayPalConnector(BaseConnection):
             raise err
         body = resp.json()
         self._token = body["access_token"]
-        # Refresh a minute early rather than learn about expiry from a 401 mid-walk.
+        # Refresh a minute early, so a token doesn't expire during a multi-page read.
         self._token_expires = time.time() + int(body.get("expires_in", 0)) - 60
         self.scopes = str(body.get("scope", "")).split()
 
@@ -317,25 +306,24 @@ class PayPalConnector(BaseConnection):
 
     @retry_paypal_operation
     def _search(self, lo: date, hi: date, page: int) -> Dict[str, Any]:
-        """One page of one ≤31-day window, retried on rate limit."""
+        """One page of a window of at most 31 days.
+
+        It asks for all fields because ``payer_info`` and ``transaction_subject`` are
+        not in the default set.
+        """
         return self._request("/v1/reporting/transactions", {
             "start_date": f"{lo.isoformat()}T00:00:00-0000",
             "end_date": f"{hi.isoformat()}T23:59:59-0000",
             "fields": "all", "page_size": PAGE_SIZE, "page": page,
         })
 
-    # ── Reads ─────────────────────────────────────────────────────────
-
     def transactions(self, start: DateLike, end: DateLike) -> List[Dict[str, Any]]:
         """
-        Every transaction initiated in [start, end] (UTC dates), all field blocks.
+        Every transaction initiated in [start, end] (UTC dates), oldest window first.
 
-        Chunked to the 31-day cap and paged. ``fields=all`` because the blocks are
-        opt-in and ``payer_info`` and ``transaction_subject`` are not in the default
-        set. ``end`` is clamped to today (UTC); a window wholly in the future is [].
+        ``end`` is cut off at today (UTC); a range wholly in the future returns [].
 
-        ⚠ Transaction Search lags real time by up to a few hours (PayPal documents up
-        to three). A payment from this morning may not be here yet.
+        Recent transactions can be missing: PayPal documents a lag of up to three hours.
         """
         lo = _as_day(start)
         hi = min(_as_day(end), datetime.now(timezone.utc).date())

@@ -1,29 +1,18 @@
 """
-Asana connector for CCEF connections library.
+Asana connector (REST API v1.0): tasks, projects, sections and workspaces.
 
-Provides access to the Asana REST API v1.0: tasks (including custom
-fields), projects, sections, and workspaces. Reads were built for
-snapshot-sync jobs (e.g. nightly Asana -> BigQuery pulls) that list every
-task in a project and flatten it downstream; task-level writes (create /
-update / complete / comment / move between sections) were added in v0.7.0
-for task-tracking workflows (e.g. the assistant MCP server).
+Reads list every task in a project, for syncs that flatten them downstream.
+Writes work at the task level, plus creating sections.
 
-Writes are safe under the retry policy: ``retry_asana_operation`` retries
-only on 429 responses, and a 429 means Asana rejected the request before
-processing it — a retried POST cannot double-create.
+Only a 429 is retried. Asana sends it instead of processing the request, so a
+retried POST cannot create a duplicate.
 
-Uses a Personal Access Token as a Bearer header. PATs work on all Asana
-plan tiers and inherit the project access of the user they belong to.
-Every response is wrapped in a ``{"data": ...}`` envelope; list endpoints
-paginate with opaque offset tokens. Default task responses are compact
-stubs, so a useful pull requires ``opt_fields`` — see
-``DEFAULT_TASK_FIELDS``. Custom fields requested via ``opt_fields``
-include ``display_value``, a universal string rendering that is the
-recommended consumption path for syncs.
+By default Asana returns compact stubs, so ask for fields with ``opt_fields``
+(see ``DEFAULT_TASK_FIELDS``). In custom fields, ``display_value`` is a string
+rendering that works for every field type; syncs should read that one.
 
-Asana returns 402 Payment Required for premium-only endpoints or
-parameters used on a free workspace; the connector surfaces that as a
-non-retryable error with an explicit message.
+Asana answers 402 Payment Required when a premium endpoint or parameter is used on
+a free workspace. The connector raises that as a ConnectionError that says so.
 """
 
 import logging
@@ -46,7 +35,7 @@ logger = logging.getLogger(__name__)
 ASANA_API_BASE = "https://app.asana.com/api/1.0"
 
 # Fields requested on task pulls unless the caller overrides them.
-# Comma-separated, dot notation for nested fields; gid is always returned.
+# Dot notation reaches nested fields; Asana always returns gid.
 DEFAULT_TASK_FIELDS = (
     "name,notes,completed,completed_at,created_at,modified_at,due_on,"
     "due_at,start_on,assignee.name,assignee.email,memberships.section.name,"
@@ -56,7 +45,6 @@ DEFAULT_TASK_FIELDS = (
 
 
 def _iso(value: Union[str, datetime]) -> str:
-    """Render a datetime filter value as an ISO-8601 string."""
     if isinstance(value, datetime):
         return value.isoformat()
     return value
@@ -66,12 +54,12 @@ class AsanaConnector(BaseConnection):
     """
     Asana connector for task, project, and workspace access.
 
-    Authenticates with a Personal Access Token from the
-    ASANA_API_KEY_PASSWORD env var and validates it against
-    ``GET /users/me`` on connect. All GIDs are opaque strings.
-    Reads cover workspaces/projects/sections/tasks; writes cover the
-    task level (create, update, complete, comment, move to section)
-    plus section creation.
+    Reads a Personal Access Token from ASANA_API_KEY_PASSWORD. A PAT works on
+    every Asana plan and sees the projects its user can see. All GIDs are
+    opaque strings.
+
+    Methods return the contents of Asana's ``data`` envelope, and list methods
+    follow every page.
 
     Examples:
         >>> with AsanaConnector() as asana:
@@ -82,7 +70,6 @@ class AsanaConnector(BaseConnection):
     """
 
     def __init__(self) -> None:
-        """Initialize the Asana connector."""
         super().__init__()
         self._api_key: Optional[str] = None
         self._session: Optional[requests.Session] = None
@@ -91,9 +78,7 @@ class AsanaConnector(BaseConnection):
 
     def connect(self) -> None:
         """
-        Load the PAT, build an HTTP session, and validate via GET /users/me.
-
-        Stores the authenticated user's gid and name for logging.
+        Load the PAT and validate it with GET /users/me.
 
         Raises:
             CredentialError: If the PAT is missing
@@ -134,7 +119,6 @@ class AsanaConnector(BaseConnection):
         logger.debug("Disconnected from Asana")
 
     def _teardown(self) -> None:
-        """Close the session and reset connection state."""
         if self._session is not None:
             self._session.close()
         self._session = None
@@ -144,12 +128,7 @@ class AsanaConnector(BaseConnection):
         self._is_connected = False
 
     def health_check(self) -> bool:
-        """
-        Check the connection by calling GET /users/me.
-
-        Returns:
-            True if the PAT is valid and the API is reachable, False otherwise
-        """
+        """Return True if connected and GET /users/me succeeds."""
         if not self._is_connected or not self._api_key:
             return False
         try:
@@ -158,10 +137,7 @@ class AsanaConnector(BaseConnection):
         except Exception:
             return False
 
-    # -- HTTP helpers ---------------------------------------------------------
-
     def _get_headers(self) -> Dict[str, str]:
-        """Return request headers with the Bearer token."""
         return {
             "Authorization": f"Bearer {self._api_key or ''}",
             "Accept": "application/json",
@@ -175,20 +151,18 @@ class AsanaConnector(BaseConnection):
         json_body: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Central HTTP method with auth session and standard error mapping.
-
-        Returns the full parsed response body (the ``data`` envelope plus
-        ``next_page`` on paginated endpoints) — callers unwrap ``data``.
+        Send one request, connecting first if needed.
 
         Args:
-            method: HTTP method (GET / POST / PUT)
+            method: HTTP method (GET / POST / PUT / DELETE)
             path: API path relative to /api/1.0 (e.g. '/workspaces')
             params: Query parameters
-            json_body: JSON request body for writes; callers pass the full
-                Asana envelope (``{"data": {...}}``)
+            json_body: JSON request body, including the ``{"data": {...}}``
+                envelope
 
         Returns:
-            Parsed JSON response body
+            The whole parsed body: the ``data`` envelope, plus ``next_page`` on
+            paginated endpoints. Callers unwrap ``data``.
 
         Raises:
             AuthenticationError: On 401 responses
@@ -253,20 +227,15 @@ class AsanaConnector(BaseConnection):
         params: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Follow offset tokens across pages and collect ``data`` items.
+        Collect the ``data`` items of every page, following offset tokens.
 
-        Always requests with an explicit ``limit`` — without one, some Asana
-        endpoints truncate around ~1,000 rows instead of returning
-        ``next_page``. Offset tokens expire as data changes and are never
-        persisted; a mid-pagination expiry surfaces as a failure of the
-        whole listing call.
+        Always sends an explicit ``limit``: without one, some Asana endpoints cut
+        off at about 1,000 rows instead of returning ``next_page``. Offset tokens
+        expire, and one that expires mid-listing fails the whole call.
 
         Args:
             path: API path to list
             params: Query parameters for the first request
-
-        Returns:
-            Combined list of all resources across pages
         """
         results: List[Dict[str, Any]] = []
         current_params: Dict[str, Any] = dict(params) if params else {}
@@ -285,19 +254,10 @@ class AsanaConnector(BaseConnection):
 
         return results
 
-    # -- Workspaces -------------------------------------------------------------
-
     @retry_asana_operation
     def get_workspaces(self) -> List[Dict[str, Any]]:
-        """
-        List all workspaces visible to the PAT, paginated.
-
-        Returns:
-            List of workspace resources
-        """
+        """List all workspaces visible to the PAT."""
         return self._paginate("/workspaces")
-
-    # -- Projects ---------------------------------------------------------------
 
     @retry_asana_operation
     def get_projects(
@@ -306,15 +266,12 @@ class AsanaConnector(BaseConnection):
         archived: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """
-        List projects in a workspace, paginated.
+        List projects in a workspace.
 
         Args:
             workspace_gid: Workspace GID
-            archived: If set, only return archived (True) or active (False)
-                projects; None returns both
-
-        Returns:
-            List of project resources
+            archived: True for only archived projects, False for only active
+                ones, None for both
         """
         params: Dict[str, Any] = {"workspace": workspace_gid}
         if archived is not None:
@@ -334,30 +291,15 @@ class AsanaConnector(BaseConnection):
             project_gid: Project GID
             opt_fields: Comma-separated fields to include (dot notation for
                 nested fields, e.g. 'custom_field_settings.custom_field.name')
-
-        Returns:
-            Project resource dict
         """
         params = {"opt_fields": opt_fields} if opt_fields else None
         body = self._request("GET", f"/projects/{project_gid}", params=params)
         return body.get("data") or {}
 
-    # -- Sections ---------------------------------------------------------------
-
     @retry_asana_operation
     def get_sections(self, project_gid: str) -> List[Dict[str, Any]]:
-        """
-        List sections in a project, paginated.
-
-        Args:
-            project_gid: Project GID
-
-        Returns:
-            List of section resources
-        """
+        """List the sections in a project."""
         return self._paginate(f"/projects/{project_gid}/sections")
-
-    # -- Tasks ------------------------------------------------------------------
 
     @retry_asana_operation
     def get_project_tasks(
@@ -368,19 +310,15 @@ class AsanaConnector(BaseConnection):
         completed_since: Optional[Union[str, datetime]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        List all tasks in a project with full fields, paginated.
+        List all tasks in a project.
 
         Args:
             project_gid: Project GID
             opt_fields: Comma-separated fields to request per task
-                (default: DEFAULT_TASK_FIELDS)
             modified_since: Only tasks modified at/after this time
                 (ISO-8601 string or datetime)
             completed_since: Only incomplete tasks or ones completed
                 at/after this time (ISO-8601 string or datetime)
-
-        Returns:
-            List of task resources
         """
         params: Dict[str, Any] = {
             "project": project_gid,
@@ -398,17 +336,7 @@ class AsanaConnector(BaseConnection):
         task_gid: str,
         opt_fields: str = DEFAULT_TASK_FIELDS,
     ) -> Dict[str, Any]:
-        """
-        Get a single task with full fields.
-
-        Args:
-            task_gid: Task GID
-            opt_fields: Comma-separated fields to request
-                (default: DEFAULT_TASK_FIELDS)
-
-        Returns:
-            Task resource dict
-        """
+        """Get a single task. ``opt_fields`` is comma-separated."""
         body = self._request(
             "GET", f"/tasks/{task_gid}", params={"opt_fields": opt_fields}
         )
@@ -420,26 +348,10 @@ class AsanaConnector(BaseConnection):
         task_gid: str,
         opt_fields: str = DEFAULT_TASK_FIELDS,
     ) -> List[Dict[str, Any]]:
-        """
-        List a task's subtasks with full fields, paginated.
-
-        Args:
-            task_gid: Parent task GID
-            opt_fields: Comma-separated fields to request per subtask
-                (default: DEFAULT_TASK_FIELDS)
-
-        Returns:
-            List of subtask resources
-        """
+        """List a task's subtasks. ``opt_fields`` is comma-separated."""
         return self._paginate(
             f"/tasks/{task_gid}/subtasks", params={"opt_fields": opt_fields}
         )
-
-    # -- Writes -------------------------------------------------------------
-    #
-    # Safe to decorate with @retry_asana_operation: it retries only on 429,
-    # which Asana raises *instead of* processing the request — a retried
-    # POST cannot double-create. Non-429 failures surface immediately.
 
     @retry_asana_operation
     def create_task(
@@ -456,7 +368,7 @@ class AsanaConnector(BaseConnection):
         opt_fields: str = DEFAULT_TASK_FIELDS,
     ) -> Dict[str, Any]:
         """
-        Create a task. Requires a home: project, parent task, or workspace.
+        Create a task. It needs a home: a project, parent task, or workspace.
 
         Args:
             name: Task title
@@ -467,11 +379,10 @@ class AsanaConnector(BaseConnection):
             notes: Plain-text task description
             due_on: Due date as YYYY-MM-DD
             assignee: Assignee user GID, or 'me'
-            extra_fields: Additional raw fields merged into the request data
-                (e.g. {'custom_fields': {...}, 'due_at': ...}) — applied
-                last, so they can override the named arguments
-            opt_fields: Fields to include in the returned task
-                (default: DEFAULT_TASK_FIELDS)
+            extra_fields: Raw fields merged into the request data last, so they
+                override the named arguments (e.g. {'custom_fields': {...},
+                'due_at': ...})
+            opt_fields: Comma-separated fields to include in the returned task
 
         Returns:
             The created task resource
@@ -528,11 +439,10 @@ class AsanaConnector(BaseConnection):
         opt_fields: str = DEFAULT_TASK_FIELDS,
     ) -> Dict[str, Any]:
         """
-        Update a task. Only the arguments provided are sent to Asana.
+        Update a task. Only the arguments you provide are sent to Asana.
 
-        None means "leave unchanged". To explicitly clear a field, pass it
-        through extra_fields with a null value (e.g.
-        ``extra_fields={'due_on': None}``).
+        None means "leave unchanged". To clear a field, pass a null through
+        extra_fields, e.g. ``extra_fields={'due_on': None}``.
 
         Args:
             task_gid: Task GID
@@ -541,10 +451,9 @@ class AsanaConnector(BaseConnection):
             due_on: New due date as YYYY-MM-DD
             assignee: New assignee user GID, or 'me'
             completed: Mark the task complete (True) or incomplete (False)
-            extra_fields: Additional raw fields merged into the request data
-                — applied last, so they can override the named arguments
-            opt_fields: Fields to include in the returned task
-                (default: DEFAULT_TASK_FIELDS)
+            extra_fields: Raw fields merged into the request data last, so they
+                override the named arguments
+            opt_fields: Comma-separated fields to include in the returned task
 
         Returns:
             The updated task resource
@@ -577,29 +486,12 @@ class AsanaConnector(BaseConnection):
         return body.get("data") or {}
 
     def complete_task(self, task_gid: str) -> Dict[str, Any]:
-        """
-        Mark a task complete. Sugar for update_task(completed=True).
-
-        Args:
-            task_gid: Task GID
-
-        Returns:
-            The updated task resource
-        """
+        """Mark a task complete and return the updated task."""
         return self.update_task(task_gid, completed=True)
 
     @retry_asana_operation
     def add_comment(self, task_gid: str, text: str) -> Dict[str, Any]:
-        """
-        Add a plain-text comment (story) to a task.
-
-        Args:
-            task_gid: Task GID
-            text: Comment text
-
-        Returns:
-            The created story resource
-        """
+        """Add a plain-text comment to a task and return the created story."""
         body = self._request(
             "POST",
             f"/tasks/{task_gid}/stories",
@@ -612,14 +504,10 @@ class AsanaConnector(BaseConnection):
         self, task_gid: str, section_gid: str
     ) -> Dict[str, Any]:
         """
-        Move a task to a section (Kanban column) within the section's project.
+        Move a task to a section (Kanban column).
 
-        The task must already belong to the section's project. Idempotent —
-        moving a task to a section it is already in is a no-op.
-
-        Args:
-            task_gid: Task GID
-            section_gid: Destination section GID
+        The task must already belong to the section's project. Moving it to the
+        section it is already in does nothing.
 
         Returns:
             Empty dict (Asana returns an empty data object)
@@ -634,11 +522,8 @@ class AsanaConnector(BaseConnection):
     @retry_asana_operation
     def delete_task(self, task_gid: str) -> Dict[str, Any]:
         """
-        Delete a task. Deleted tasks go to Asana's trash (recoverable in the
-        UI for 30 days).
-
-        Args:
-            task_gid: Task GID
+        Delete a task. It goes to Asana's trash, where it can be restored in the
+        UI for 30 days.
 
         Returns:
             Empty dict (Asana returns an empty data object)
@@ -648,16 +533,7 @@ class AsanaConnector(BaseConnection):
 
     @retry_asana_operation
     def create_section(self, project_gid: str, name: str) -> Dict[str, Any]:
-        """
-        Create a section (Kanban column) in a project.
-
-        Args:
-            project_gid: Project GID
-            name: Section name
-
-        Returns:
-            The created section resource
-        """
+        """Create a section (Kanban column) in a project and return it."""
         body = self._request(
             "POST",
             f"/projects/{project_gid}/sections",
@@ -667,12 +543,7 @@ class AsanaConnector(BaseConnection):
 
 
 def _parse_retry_after(headers: Any) -> int:
-    """
-    Extract a retry-after duration in seconds from a 429 response.
-
-    Asana sends a Retry-After header (seconds). Defaults to 60s if the
-    header is missing or unparseable.
-    """
+    """Return the Retry-After header in seconds, or 60 if it is missing or unparseable."""
     retry_after = headers.get("Retry-After")
     if retry_after:
         try:

@@ -1,34 +1,21 @@
-"""Microsoft Graph mail connector for the CCEF connections library.
+"""Microsoft Graph mail connector: sends mail as a Common Cause mailbox.
 
-Sends mail as a Common Cause mailbox through Microsoft Graph, using the Azure
-app "Claude Mail Automation" (client-credentials flow, application
-``Mail.Send``). There is no signed-in user, which is what makes unattended
-sending from a scheduled job possible.
-
-Proven in cc-notifications (2026-08-20) and since copied into several
-projects; this is the shared version those copies should move to.
-
-Things that will otherwise cost someone an afternoon:
+Uses the Azure app "Claude Mail Automation" with the client-credentials flow, so
+no user has to sign in and scheduled jobs can send.
 
 * **The sender must be on IT's allowlist.** An Exchange
-  ``ApplicationAccessPolicy`` (2026-10-01) scopes the app to ``grants@``,
-  ``portfolios@`` and ``dataops@``. Any other mailbox is refused with a 403
-  even though the mailbox exists -- that is a policy request to IT, not a
-  code or credential bug.
-* **202 means accepted, not delivered.** Graph queues the message. A 202
-  with no arrival is an Exchange question (transport rules, junk folder).
-* **The app holds Mail.Send and nothing else.** ``GET /users/{address}``
-  returns 403 and that is correct; don't use it as a pre-flight check.
-* **The client secret expires** (Azure secrets run 6-24 months). An
+  ``ApplicationAccessPolicy`` limits the app to ``grants@``, ``portfolios@`` and
+  ``dataops@``. Any other mailbox gets a 403 even though it exists. Ask IT to add
+  it; the code and credential are fine.
+* **202 means accepted, not delivered.** If a message was accepted and never
+  arrived, look in Exchange (transport rules, junk folder).
+* **The app holds Mail.Send and nothing else.** ``GET /users/{address}`` always
+  returns 403, so don't use it as a check before sending.
+* **The client secret expires** (Azure secrets last 6-24 months). An
   ``invalid_client`` from the token endpoint usually means it has.
 
 Credential: ``SEND_EMAIL_CREDENTIALS_PASSWORD``, JSON
-``{"tenant_id", "client_id", "client_secret", "default_sender"}``. The sender
-is resolved per call, then from the ``SEND_EMAIL_SENDER`` env var, then from
-``default_sender``.
-
-Only depends on ``requests`` (a base install dependency), so no extra is
-required.
+``{"tenant_id", "client_id", "client_secret", "default_sender"}``.
 
 Examples:
     >>> from ccef_connections import GraphMailConnector
@@ -64,8 +51,7 @@ GRAPH_SCOPE = "https://graph.microsoft.com/.default"
 TOKEN_URL = "https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
 SENDER_ENV = "SEND_EMAIL_SENDER"
 
-# Refresh this long before the token's stated expiry, so a send never goes out
-# on a token that dies in flight.
+# Refresh this long before the token's stated expiry, so it can't expire mid-send.
 TOKEN_SKEW_SECONDS = 300
 
 
@@ -82,12 +68,11 @@ def _recipients(addresses: List[str]) -> List[Dict[str, Any]]:
 class GraphMailConnector(BaseConnection):
     """Send mail as a Common Cause mailbox through Microsoft Graph.
 
-    The access token is fetched on first send and reused until shortly before
-    it expires (Graph tokens last about an hour).
+    Connects on first use. The access token is fetched on the first send and
+    reused until shortly before it expires.
     """
 
     def __init__(self) -> None:
-        """Initialize the Graph mail connector."""
         super().__init__()
         self._creds: Optional[Dict[str, str]] = None
         self._token: Optional[str] = None
@@ -105,8 +90,7 @@ class GraphMailConnector(BaseConnection):
             self._is_connected = True
             logger.info("Loaded Microsoft Graph mail credentials")
         except CredentialError:
-            # Re-raised as-is, as EmailConnector does: a missing credential is
-            # not a connection failure.
+            # Not wrapped: a missing credential is not a connection failure.
             logger.error("Failed to connect to Graph mail: credentials missing")
             raise
         except Exception as e:
@@ -122,13 +106,9 @@ class GraphMailConnector(BaseConnection):
         logger.debug("Disconnected from Graph mail")
 
     def health_check(self) -> bool:
-        """Return True if connected with credentials loaded.
-
-        No live call: the app can't read anything (Mail.Send only), and a
-        probe send would be a real email."""
+        """Whether credentials are loaded. Makes no API call: the app can't read
+        anything, and a test send would be a real email."""
         return bool(self._is_connected and self._creds)
-
-    # -- Auth -----------------------------------------------------------------
 
     def _ensure_connected(self) -> None:
         if not self._is_connected or not self._creds:
@@ -162,8 +142,8 @@ class GraphMailConnector(BaseConnection):
             raise ConnectionError(f"Graph token request failed: {e}") from e
 
         if resp.status_code in (400, 401):
-            # invalid_client (expired secret) and unauthorized_client both
-            # arrive here; the body says which.
+            # invalid_client (expired secret) and unauthorized_client both land
+            # here; the body says which.
             raise AuthenticationError(
                 f"Graph token request rejected ({resp.status_code}): {resp.text[:500]}"
             )
@@ -176,8 +156,6 @@ class GraphMailConnector(BaseConnection):
         self._token = payload["access_token"]
         self._token_expires_at = time.time() + float(payload.get("expires_in", 3600))
         return self._token
-
-    # -- Public API -----------------------------------------------------------
 
     def resolve_sender(self, sender: Optional[str] = None) -> str:
         """Return the mailbox a send would go out as.
@@ -225,19 +203,20 @@ class GraphMailConnector(BaseConnection):
                 are given.
             text: Plain-text body, used when ``html`` is not given.
             sender: Mailbox to send as (see :meth:`resolve_sender`). It must
-                be on IT's ApplicationAccessPolicy allowlist.
+                be on IT's allowlist.
             cc / bcc / reply_to: Optional address or list of addresses.
-            save_to_sent_items: Keep a copy in the sender's Sent Items
-                (default True) -- usually the only audit trail a job has.
+            save_to_sent_items: Keep a copy in the sender's Sent Items, which
+                is usually the only audit trail a job has.
 
         Returns:
-            The HTTP status, 202 (accepted -- queued, not yet delivered).
+            The HTTP status, always 202: accepted, not yet delivered.
 
         Raises:
             ValueError: If there are no recipients, no body, or no sender.
+            CredentialError: If the credential is missing or incomplete.
             AuthenticationError: On 401/403. A 403 for a real mailbox almost
-                always means the sender isn't on the access policy.
-            RateLimitError: On 429 (retried by the decorator).
+                always means the sender isn't on the allowlist.
+            RateLimitError: On 429, after 5 attempts.
             ConnectionError: On other HTTP errors or network failures.
         """
         to_list = _as_list(to)

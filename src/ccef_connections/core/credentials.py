@@ -1,9 +1,8 @@
 """
-Credential management for CCEF connections.
+Credential loading for CCEF connections.
 
-This module handles loading credentials from environment variables using the
-{CREDENTIAL_NAME}_PASSWORD naming convention required for Civis compatibility.
-Supports both local development (.env files) and Civis production environments.
+Credentials come from environment variables named ``{CREDENTIAL_NAME}_PASSWORD``,
+the convention Civis uses, or from a local .env file.
 """
 
 import json
@@ -20,11 +19,14 @@ logger = logging.getLogger(__name__)
 
 class CredentialManager:
     """
-    Manages credentials for CCEF connections.
+    Reads credentials from ``{CREDENTIAL_NAME}_PASSWORD`` environment variables.
 
-    Supports the {CREDENTIAL_NAME}_PASSWORD naming convention for Civis
-    compatibility while also working seamlessly in local development
-    environments with .env files.
+    A singleton. Loads a .env file, if there is one, the first time it is created.
+    Credentials are cached after the first read; call :meth:`clear_cache` to pick up a
+    changed value.
+
+    The service-specific ``get_*`` methods raise CredentialError when their credential is
+    missing or malformed.
     """
 
     _instance: Optional["CredentialManager"] = None
@@ -32,13 +34,13 @@ class CredentialManager:
     _env_loaded: bool = False
 
     def __new__(cls) -> "CredentialManager":
-        """Implement singleton pattern."""
+        """Return the single shared instance."""
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
 
     def __init__(self) -> None:
-        """Initialize the credential manager."""
+        """Load the .env file, once."""
         if not self._env_loaded:
             # Load .env file if it exists (local development)
             load_dotenv()
@@ -49,33 +51,32 @@ class CredentialManager:
         self, name: str, required: bool = True, is_json: bool = False
     ) -> Optional[Any]:
         """
-        Get a credential by name using the {NAME}_PASSWORD pattern.
+        Get a credential from the ``{name}_PASSWORD`` environment variable.
 
         Args:
-            name: The credential name (e.g., 'AIRTABLE_API_KEY')
-            required: Whether the credential is required (raises error if missing)
-            is_json: Whether to parse the credential as JSON
+            name: The credential name without ``_PASSWORD`` (e.g. 'AIRTABLE_API_KEY')
+            required: Raise if the variable is not set, instead of returning None
+            is_json: Parse the credential as JSON. Ignored if ``name`` is already
+                cached: the cached value comes back as it was first read.
 
         Returns:
-            The credential value (string or parsed JSON dict)
+            The string or parsed JSON, or None if it is not required and not set. A
+            variable that is set but empty comes back as "".
 
         Raises:
-            CredentialError: If a required credential is missing or invalid
+            CredentialError: If a required credential is not set, or JSON is invalid
 
         Examples:
             >>> manager = CredentialManager()
             >>> api_key = manager.get_credential('AIRTABLE_API_KEY')
             >>> gcp_creds = manager.get_credential('BIGQUERY_CREDENTIALS', is_json=True)
         """
-        # Check cache first
         if name in self._credentials_cache:
             logger.debug(f"Retrieved credential from cache: {name}")
             return self._credentials_cache[name]
 
-        # Construct the environment variable name
         env_var_name = f"{name}_PASSWORD"
 
-        # Get the credential from environment
         credential = os.getenv(env_var_name)
 
         if credential is None:
@@ -88,7 +89,6 @@ class CredentialManager:
             logger.debug(f"Optional credential not found: {name}")
             return None
 
-        # Parse JSON if requested
         if is_json:
             try:
                 credential = json.loads(credential)
@@ -99,45 +99,24 @@ class CredentialManager:
                     f"Ensure the credential is valid JSON."
                 )
 
-        # Cache the credential
         self._credentials_cache[name] = credential
         logger.debug(f"Loaded and cached credential: {name}")
 
         return credential
 
     def get_airtable_key(self) -> str:
-        """
-        Get the Airtable API key.
-
-        Returns:
-            The Airtable API key
-
-        Raises:
-            CredentialError: If the credential is missing
-        """
+        """Get the Airtable API key (``AIRTABLE_API_KEY_PASSWORD``)."""
         return str(self.get_credential("AIRTABLE_API_KEY"))
 
     def get_openai_key(self) -> str:
-        """
-        Get the OpenAI API key.
-
-        Returns:
-            The OpenAI API key
-
-        Raises:
-            CredentialError: If the credential is missing
-        """
+        """Get the OpenAI API key (``OPENAI_API_KEY_PASSWORD``)."""
         return str(self.get_credential("OPENAI_API_KEY"))
 
     def get_google_sheets_credentials(self) -> Dict[str, Any]:
         """
-        Get Google Sheets service account credentials.
+        Get the Google Sheets service account JSON, parsed.
 
-        Returns:
-            The parsed service account JSON credentials
-
-        Raises:
-            CredentialError: If the credential is missing or invalid JSON
+        Read from ``GOOGLE_SHEETS_CREDENTIALS_PASSWORD``.
         """
         creds = self.get_credential("GOOGLE_SHEETS_CREDENTIALS", is_json=True)
         if not isinstance(creds, dict):
@@ -150,19 +129,12 @@ class CredentialManager:
         self, credential_name: str = "BIGQUERY_CREDENTIALS"
     ) -> Dict[str, Any]:
         """
-        Get BigQuery service account credentials.
+        Get BigQuery service account JSON, parsed.
 
         Args:
-            credential_name: Credential name without the ``_PASSWORD`` suffix.
-                Defaults to ``BIGQUERY_CREDENTIALS``; pass another (e.g.
-                ``BIGQUERY_CC_CREDENTIALS``) when a project needs a second
-                service account for a different GCP project.
-
-        Returns:
-            The parsed service account JSON credentials
-
-        Raises:
-            CredentialError: If the credential is missing or invalid JSON
+            credential_name: Credential name without the ``_PASSWORD`` suffix. Pass
+                another (e.g. ``BIGQUERY_CC_CREDENTIALS``) when a project needs a
+                second service account for a different GCP project.
         """
         creds = self.get_credential(credential_name, is_json=True)
         if not isinstance(creds, dict):
@@ -174,11 +146,7 @@ class CredentialManager:
         Get HelpScout OAuth2 client credentials.
 
         Returns:
-            Dict with 'app_id' and 'app_secret' keys
-
-        Raises:
-            CredentialError: If the credential is missing, invalid JSON,
-                or missing required keys
+            ``HELPSCOUT_CREDENTIALS_PASSWORD`` as a dict with 'app_id' and 'app_secret'
         """
         creds = self.get_credential("HELPSCOUT_CREDENTIALS", is_json=True)
         if not isinstance(creds, dict):
@@ -196,18 +164,13 @@ class CredentialManager:
         """
         Get Zendesk OAuth2 client credentials.
 
-        Zendesk is removing API tokens as an auth method (creation blocked
-        2026-10-27, all tokens deactivated 2027-04-30), so this is the
-        client_credentials pair, not a token. ``client_id`` is the OAuth
-        client's *Identifier* field -- an author-chosen slug -- not its
-        numeric id.
+        This is a client_credentials pair, not an API token: Zendesk deactivates all
+        API tokens on 2027-04-30.
 
         Returns:
-            Dict with 'client_id' and 'client_secret' keys
-
-        Raises:
-            CredentialError: If the credential is missing, invalid JSON,
-                or missing required keys
+            ``ZENDESK_CREDENTIALS_PASSWORD`` as a dict with 'client_secret' and
+            'client_id', which is the OAuth client's *Identifier* field (a slug its
+            author chose), not its numeric id
         """
         creds = self.get_credential("ZENDESK_CREDENTIALS", is_json=True)
         if not isinstance(creds, dict):
@@ -226,14 +189,8 @@ class CredentialManager:
         Get an Action Network API key.
 
         Args:
-            credential_name: The credential, without ``_PASSWORD``. Each AN
-                group has its own key; the default is the original one.
-
-        Returns:
-            The Action Network API key
-
-        Raises:
-            CredentialError: If the credential is missing
+            credential_name: Credential name without ``_PASSWORD``. Each AN group has
+                its own key; the default is the original one.
         """
         return str(self.get_credential(credential_name))
 
@@ -242,11 +199,8 @@ class CredentialManager:
         Get Zoom Server-to-Server OAuth credentials.
 
         Returns:
-            Dict with 'account_id', 'client_id', and 'client_secret' keys
-
-        Raises:
-            CredentialError: If the credential is missing, invalid JSON,
-                or missing required keys
+            ``ZOOM_CREDENTIALS_PASSWORD`` as a dict with 'account_id', 'client_id' and
+            'client_secret'
         """
         creds = self.get_credential("ZOOM_CREDENTIALS", is_json=True)
         if not isinstance(creds, dict):
@@ -263,15 +217,7 @@ class CredentialManager:
         return creds
 
     def get_ptv_api_key(self) -> str:
-        """
-        Get the Protect the Vote (PTV) API key.
-
-        Returns:
-            The PTV API key
-
-        Raises:
-            CredentialError: If the credential is missing
-        """
+        """Get the Protect the Vote (PTV) API key (``PTV_API_KEY_PASSWORD``)."""
         return str(self.get_credential("PTV_API_KEY"))
 
     def get_action_builder_credentials(self) -> Dict[str, Any]:
@@ -279,11 +225,8 @@ class CredentialManager:
         Get Action Builder API credentials.
 
         Returns:
-            Dict with 'api_token' and 'subdomain' keys
-
-        Raises:
-            CredentialError: If the credential is missing, invalid JSON,
-                or missing required keys
+            ``ACTION_BUILDER_CREDENTIALS_PASSWORD`` as a dict with 'api_token' and
+            'subdomain'
         """
         creds = self.get_credential("ACTION_BUILDER_CREDENTIALS", is_json=True)
         if not isinstance(creds, dict):
@@ -298,39 +241,20 @@ class CredentialManager:
         return creds
 
     def get_asana_api_key(self) -> str:
-        """
-        Get the Asana Personal Access Token.
-
-        Returns:
-            The Asana Personal Access Token
-
-        Raises:
-            CredentialError: If the credential is missing
-        """
+        """Get the Asana Personal Access Token (``ASANA_API_KEY_PASSWORD``)."""
         return str(self.get_credential("ASANA_API_KEY"))
 
     def get_geocodio_key(self) -> str:
-        """
-        Get the Geocodio API key.
-
-        Returns:
-            The Geocodio API key
-
-        Raises:
-            CredentialError: If the credential is missing
-        """
+        """Get the Geocodio API key (``GEOCODIO_API_KEY_PASSWORD``)."""
         return str(self.get_credential("GEOCODIO_API_KEY"))
 
     def get_google_maps_key(self) -> str:
         """
         Get the Google Maps Platform API key (Address Validation).
 
-        A BARE ``AIza...`` string. A JSON-wrapped key is sent verbatim and
-        Google answers "The provided API key is invalid", which reads like a
-        bad key rather than a storage mistake, so that case is refused here.
-
-        Raises:
-            CredentialError: If the credential is missing or JSON-wrapped
+        ``GOOGLE_MAPS_API_KEY_PASSWORD`` must be the bare ``AIza...`` string. A
+        JSON-wrapped key raises CredentialError, because Google would answer it with
+        "The provided API key is invalid", which hides the storage mistake.
         """
         key = str(self.get_credential("GOOGLE_MAPS_API_KEY")).strip()
         if key.startswith("{"):
@@ -342,14 +266,9 @@ class CredentialManager:
 
     def get_signupgenius_key(self) -> str:
         """
-        Get the SignUpGenius API key (Pro accounts: Settings → Pro Tools →
-        API Management).
+        Get the SignUpGenius API key (``SIGNUPGENIUS_API_KEY_PASSWORD``).
 
-        Returns:
-            The SignUpGenius API key
-
-        Raises:
-            CredentialError: If the credential is missing
+        Pro accounts create one under Settings → Pro Tools → API Management.
         """
         return str(self.get_credential("SIGNUPGENIUS_API_KEY"))
 
@@ -357,21 +276,16 @@ class CredentialManager:
         """
         Get ActBlue CSV API credentials for one entity.
 
-        Each ActBlue entity has its own API credential:
-        ``ACTBLUE_C4_API_KEY_PASSWORD`` (Common Cause) and
-        ``ACTBLUE_C3_API_KEY_PASSWORD`` (Common Cause Education Fund), each
-        ``{"uuid": "...", "secret": "..."}`` (created in ActBlue under
-        Dashboard → Admin → API Credentials).
+        Each entity has its own: ``ACTBLUE_C4_API_KEY_PASSWORD`` (Common Cause) and
+        ``ACTBLUE_C3_API_KEY_PASSWORD`` (Common Cause Education Fund), both
+        ``{"uuid": "...", "secret": "..."}``. Create them in ActBlue under
+        Dashboard → Admin → API Credentials.
 
         Args:
             entity: ``"c4"`` or ``"c3"``
 
         Returns:
             Dict with ``uuid`` and ``secret``
-
-        Raises:
-            CredentialError: If the entity is unknown, or the credential is
-                missing, not JSON, or lacking either key
         """
         entity = str(entity).lower()
         if entity not in ("c3", "c4"):
@@ -386,20 +300,15 @@ class CredentialManager:
 
     def get_callhub_credentials(self) -> Dict[str, Optional[str]]:
         """
-        Get the CallHub manager API key and (optionally) the account's API domain.
+        Get the CallHub manager API key and, optionally, the account's API domain.
 
-        ``CALLHUB_API_KEY_PASSWORD`` is either the bare key (Settings → Account
-        → API Key) or JSON carrying the key alongside the account's region-
-        specific API domain, shown on the same settings page::
+        ``CALLHUB_API_KEY_PASSWORD`` is either the bare key or JSON that also carries the
+        account's region-specific API domain. Both are under Settings → Account → API Key::
 
             {"api_key": "abc123...", "api_domain": "https://api-na1.callhub.io"}
 
         Returns:
             Dict with ``api_key`` and ``api_domain`` (None when not given)
-
-        Raises:
-            CredentialError: If the credential is missing, or is JSON without
-                an ``api_key`` field
         """
         text = str(self.get_credential("CALLHUB_API_KEY")).strip()
         if not text.startswith("{"):
@@ -426,21 +335,16 @@ class CredentialManager:
         """
         Get the Power Automate user-profile flow endpoint and automation key.
 
-        The URL is held in ``USER_PROFILE_API_URI`` rather than under the
-        ``_PASSWORD`` convention, because it is an address rather than a
-        secret in the usual sense -- though it is treated as one, since it
-        embeds the Power Platform environment ID, the workflow GUID and a SAS
-        signature.
+        The URL comes from ``USER_PROFILE_API_URI``, without the ``_PASSWORD`` suffix, and
+        the key from ``USER_PROFILE_API_CREDENTIALS_PASSWORD``. Treat the URL as a secret
+        too: it embeds the Power Platform environment ID, workflow GUID and SAS signature.
 
-        Surrounding quotes are stripped from the URL. An unbalanced trailing
-        quote from a hand-edited .env lands inside the SAS signature and makes
-        every call fail with a 401 that looks like a bad key.
+        Surrounding quotes are stripped from the URL. A stray trailing quote would become
+        part of the SAS signature, and every call would fail with a 401 that looks like a
+        bad key.
 
         Returns:
             Dict with ``uri`` and ``key``
-
-        Raises:
-            CredentialError: If either value is missing
         """
         uri = os.getenv("USER_PROFILE_API_URI")
         if not uri or not uri.strip():
@@ -455,31 +359,16 @@ class CredentialManager:
         }
 
     def get_resend_api_key(self) -> str:
-        """
-        Get the Resend transactional-email API key.
-
-        Returns:
-            The Resend API key
-
-        Raises:
-            CredentialError: If the credential is missing
-        """
+        """Get the Resend transactional-email API key (``RESEND_API_KEY_PASSWORD``)."""
         return str(self.get_credential("RESEND_API_KEY"))
 
     def get_graph_mail_credentials(self) -> Dict[str, str]:
         """
         Get the Microsoft Graph mail app ("Claude Mail Automation") credentials.
 
-        ``SEND_EMAIL_CREDENTIALS_PASSWORD`` holds ``{"tenant_id": ...,
-        "client_id": ..., "client_secret": ..., "default_sender": ...}``.
-        ``default_sender`` is optional.
-
         Returns:
-            Dict with ``tenant_id``, ``client_id``, ``client_secret`` and, when
-            present, ``default_sender``
-
-        Raises:
-            CredentialError: If missing, not JSON, or lacking a required key
+            ``SEND_EMAIL_CREDENTIALS_PASSWORD`` as a dict with ``tenant_id``,
+            ``client_id``, ``client_secret`` and, when present, ``default_sender``
         """
         creds = self.get_credential("SEND_EMAIL_CREDENTIALS", is_json=True)
         required = ("tenant_id", "client_id", "client_secret")
@@ -498,53 +387,22 @@ class CredentialManager:
         Get a GitHub Personal Access Token.
 
         Args:
-            credential_name: Name of the credential (default: "GITHUB_PAT").
-                The env var read is {credential_name}_PASSWORD. Use a
-                project-specific name when running multiple GitHub-writing
-                scripts in the same environment so each holds a scope-
-                minimized token (e.g. "DYNAMIC_ACTION_MAP_GITHUB_PAT").
-
-        Returns:
-            The PAT as a string
-
-        Raises:
-            CredentialError: If the credential is missing
+            credential_name: Credential name without ``_PASSWORD``. Give each
+                GitHub-writing script in a shared environment its own (e.g.
+                "DYNAMIC_ACTION_MAP_GITHUB_PAT") so each token has minimal scope.
         """
         return str(self.get_credential(credential_name))
 
     def get_hex_api_key(self, credential_name: str = "HEX_API_KEY") -> str:
-        """
-        Get a Hex personal access token.
-
-        Args:
-            credential_name: Name of the credential (default: "HEX_API_KEY").
-                The env var read is {credential_name}_PASSWORD.
-
-        Returns:
-            The token as a string
-
-        Raises:
-            CredentialError: If the credential is missing
-        """
+        """Get a Hex personal access token from ``{credential_name}_PASSWORD``."""
         return str(self.get_credential(credential_name))
 
     def get_chariot_key(self, credential_name: str = "CHARIOT_API_KEY") -> str:
         """
-        Get the Chariot REST API key.
+        Get the Chariot REST API key from ``{credential_name}_PASSWORD``.
 
-        ⚠ **Single-field JSON, not a bare string**: ``{"key": "sk_live_..."}``. There
-        is no ``api_name`` because Chariot is one account per credential, unlike
-        Stripe's several. A bare string is accepted too, for tolerance.
-
-        Args:
-            credential_name: Name of the credential (default: "CHARIOT_API_KEY").
-                The env var read is {credential_name}_PASSWORD.
-
-        Returns:
-            The API key as a string
-
-        Raises:
-            CredentialError: If the credential is missing or carries no key
+        ⚠ The credential is single-field JSON, ``{"key": "sk_live_..."}``. A bare string
+        also works, as do the field names ``api_key``, ``token`` and ``secret``.
         """
         raw = self.get_credential(credential_name)
         if isinstance(raw, str):
@@ -570,28 +428,19 @@ class CredentialManager:
 
     def get_paypal_credentials(self, credential_name: str = "PAYPAL_API_KEY") -> Dict[str, str]:
         """
-        Get a PayPal REST app's client id and secret.
+        Get a PayPal REST app's client id and secret from ``{credential_name}_PASSWORD``.
 
-        JSON: ``{"client_id": "...", "secret": "..."}``.
-
-        ⚠ **Several key spellings are accepted** — the catalog first seeded this as
-        ``{"client ID": ..., "secret": ...}``, so ``client_id`` / ``client ID`` /
-        ``clientId`` / ``client id`` and ``secret`` / ``client_secret`` /
-        ``clientSecret`` all work. A rotation should not need a code change.
-
-        ⚠ **The same value in both fields is refused.** It has happened: one value
-        seeded twice. PayPal answers that with a bare ``invalid_client``, which reads
-        as the wrong environment rather than a bad seed.
-
-        Args:
-            credential_name: Name of the credential (default: "PAYPAL_API_KEY").
-                The env var read is {credential_name}_PASSWORD.
+        The credential is JSON: ``{"client_id": "...", "secret": "..."}``. The spellings
+        ``client ID`` / ``clientId`` / ``client id`` and ``client_secret`` /
+        ``clientSecret`` work too.
 
         Returns:
             ``{"client_id": ..., "secret": ...}``
 
         Raises:
-            CredentialError: If the credential is missing, not JSON, or incomplete
+            CredentialError: If the credential is missing, not JSON or incomplete, or if
+                both fields hold the same value. PayPal answers that last one with a bare
+                ``invalid_client``, which looks like the wrong environment.
         """
         raw = self.get_credential(credential_name)
         if isinstance(raw, str):
@@ -629,21 +478,18 @@ class CredentialManager:
         """
         Get a Shopify Dev Dashboard app's store, client id and secret.
 
-        JSON: ``{"shop": "...", "client_id": "...", "client_secret": "..."}``.
-
-        ``shop`` is the store's myshopify.com name; a full ``https://x.myshopify.com/``
-        is trimmed to ``x``. ⚠ **Several key spellings are accepted**, as for PayPal: the
-        first seed used ``client id`` / ``client secret`` with spaces.
-
-        Args:
-            credential_name: Name of the credential (default: "SHOPIFY_API_KEY").
-                The env var read is {credential_name}_PASSWORD.
+        ``{credential_name}_PASSWORD`` is JSON:
+        ``{"shop": "...", "client_id": "...", "client_secret": "..."}``. Key names ignore
+        case and may use spaces for underscores; common variants such as ``store``,
+        ``api_key`` and ``api_secret`` work too.
 
         Returns:
-            ``{"shop": ..., "client_id": ..., "client_secret": ...}``
+            ``{"shop": ..., "client_id": ..., "client_secret": ...}``. ``shop`` is the
+            store's myshopify.com name: ``https://x.myshopify.com/`` is trimmed to ``x``.
 
         Raises:
-            CredentialError: If the credential is missing, not JSON, or incomplete
+            CredentialError: If the credential is missing, not JSON or incomplete, or if
+                the client id and secret are the same value
         """
         raw = self.get_credential(credential_name)
         if isinstance(raw, str):
@@ -683,50 +529,24 @@ class CredentialManager:
 
     def get_render_api_key(self, credential_name: str = "RENDER_API_KEY") -> str:
         """
-        Get a Render API key.
+        Get a Render API key (prefixed ``rnd_``) from ``{credential_name}_PASSWORD``.
 
-        Render API keys are **workspace-wide and unscoped** — one key can read
-        and modify every service in the workspace, and Render offers no
-        per-service or read-only variant. There is no way to hand a script a
-        narrower key, so treat the key itself as the blast radius and keep it
-        out of anything that also runs untrusted input.
-
-        Args:
-            credential_name: Name of the credential (default: "RENDER_API_KEY").
-                The env var read is {credential_name}_PASSWORD.
-
-        Returns:
-            The API key as a string (Render's keys are prefixed ``rnd_``)
-
-        Raises:
-            CredentialError: If the credential is missing
+        ⚠ Render keys are workspace-wide and unscoped: one key can read and modify every
+        service, and there is no read-only or per-service kind. Keep it out of anything
+        that also runs untrusted input.
         """
         return str(self.get_credential(credential_name))
 
     def get_civis_api_key(self, credential_name: str = "CIVIS_API_KEY") -> str:
         """
-        Get a Civis Platform API key.
+        Get a Civis Platform API key from ``{credential_name}_PASSWORD``.
 
-        ⚠ Unlike every other credential here, this one has a hard shelf life:
-        Civis caps API keys at 30 days and offers no service-account path, so
-        the key WILL expire and an expired key 401s exactly like a wrong one.
-        ``CivisConnector.api_key_status()`` reads the live expiry back from the
-        platform — use it rather than tracking the date by hand.
+        ⚠ Civis keys last at most 30 days, with no service-account alternative, and an
+        expired key gets the same 401 as a wrong one. ``CivisConnector.api_key_status()``
+        reads the live expiry.
 
-        Note the direction of the naming convention here. Everywhere else,
-        ``{NAME}_PASSWORD`` means "a secret that Civis will inject into a
-        container". This one is the key that talks *to* Civis, and it carries
-        the same suffix purely for consistency with the rest of the fleet.
-
-        Args:
-            credential_name: Name of the credential (default: "CIVIS_API_KEY").
-                The env var read is {credential_name}_PASSWORD.
-
-        Returns:
-            The API key as a string
-
-        Raises:
-            CredentialError: If the credential is missing
+        This is the key for calling Civis. It is not a secret that Civis injects into a
+        container, although it follows the same naming.
         """
         return str(self.get_credential(credential_name))
 
@@ -735,12 +555,8 @@ class CredentialManager:
         Get ROI CRM OAuth2 Client Credentials.
 
         Returns:
-            Dict with 'client_id', 'client_secret', 'audience', and
-            'roi_client_code' keys
-
-        Raises:
-            CredentialError: If the credential is missing, invalid JSON,
-                or missing required keys
+            ``ROI_CRM_CREDENTIALS_PASSWORD`` as a dict with 'client_id',
+            'client_secret', 'audience' and 'roi_client_code'
         """
         creds = self.get_credential("ROI_CRM_CREDENTIALS", is_json=True)
         if not isinstance(creds, dict):
@@ -760,24 +576,17 @@ class CredentialManager:
 
     # ── Stripe ────────────────────────────────────────────────────────
     #
-    # ⚠ A Stripe API key is scoped to ONE Stripe account, and CCEF runs several
-    # side by side (C3/Action Network, C4 main, the online stores). So Stripe is
-    # the one credential here that is inherently plural, and two layouts are
-    # accepted:
+    # A Stripe API key is scoped to ONE Stripe account, and CCEF has several. Two
+    # layouts are accepted:
     #
-    #   one variable per account -- the preferred form, because the meta-project
-    #   reseeds a fixed set of named keys and this lets each account be granted
-    #   and rotated on its own:
+    #   One variable per account. Preferred, because each account can then be granted
+    #   and rotated on its own. The account name comes from the variable name:
+    #   STRIPE_C3_CREDENTIALS_PASSWORD -> "c3", STRIPE_STORE_TX_... -> "store_tx".
     #       STRIPE_C3_CREDENTIALS_PASSWORD={"api_name":"stripeclaudec3","key":"rk_live_..."}
-    #       STRIPE_C4_CREDENTIALS_PASSWORD={"api_name":"stripeclaudec4","key":"rk_live_..."}
     #
-    #   one variable holding them all, for a project that would rather keep a
-    #   single entry, or a bare key for a project that only touches one account:
+    #   One variable for all of them, or a bare key, which becomes account "default":
     #       STRIPE_CREDENTIALS_PASSWORD={"c3":"rk_live_...","c4":"rk_live_..."}
     #       STRIPE_CREDENTIALS_PASSWORD=rk_live_...
-    #
-    # The account name in the per-variable form comes from the variable itself:
-    # STRIPE_C3_CREDENTIALS -> "c3", STRIPE_STORE_TX_CREDENTIALS -> "store_tx".
 
     _STRIPE_PREFIX = "STRIPE_"
     _STRIPE_SUFFIX = "_CREDENTIALS_PASSWORD"
@@ -786,24 +595,26 @@ class CredentialManager:
         """
         Get every configured Stripe account, with its key and optional api_name.
 
-        See the module comment above for the two accepted layouts. Reads the
-        environment directly rather than through the credential cache, because the
-        set of accounts is discovered by scanning variable names.
+        Set one variable per account, ``STRIPE_{ACCOUNT}_CREDENTIALS_PASSWORD``, holding
+        ``{"api_name": "...", "key": "rk_live_..."}`` or a bare key. Or set
+        ``STRIPE_CREDENTIALS_PASSWORD`` to JSON of account name -> key, or to one bare
+        key (account "default"). A per-account variable wins over the combined one, and
+        an empty one is skipped.
+
+        Reads the environment on every call, not the credential cache.
 
         Returns:
-            Dict of account name -> {"key": ..., "api_name": ...}, where
-            ``api_name`` is "" when the credential did not carry one
+            Dict of account name -> {"key": ..., "api_name": ...}, where ``api_name``
+            is "" when the credential did not carry one
 
         Raises:
-            CredentialError: If no Stripe credential is set, or one is malformed,
-                or a key does not look like a Stripe key
+            CredentialError: If no Stripe credential is set, one is malformed, or a key
+                does not look like a full Stripe secret or restricted key
 
         Examples:
             >>> manager = CredentialManager()
             >>> sorted(manager.get_stripe_accounts())
             ['c3', 'c4']
-            >>> manager.get_stripe_accounts()["c3"]["api_name"]
-            'stripeclaudec3'
         """
         found: Dict[str, Dict[str, str]] = {}
 
@@ -811,7 +622,6 @@ class CredentialManager:
             self._validate_stripe_key(account, key, source)
             found[account] = {"key": key, "api_name": api_name}
 
-        # 1. One variable per account.
         for env_name, raw in sorted(os.environ.items()):
             if not (env_name.startswith(self._STRIPE_PREFIX)
                     and env_name.endswith(self._STRIPE_SUFFIX)):
@@ -822,8 +632,7 @@ class CredentialManager:
             account = middle.lower()
             text = (raw or "").strip()
             if not text:
-                # A placeholder line the meta-project has not filled in yet is not
-                # an error -- it is how --reseed-credentials knows to deliver here.
+                # An empty placeholder is not an error; --reseed-credentials fills it.
                 logger.debug("Stripe account %r declared but empty; skipped", account)
                 continue
             if text.startswith("{"):
@@ -845,8 +654,8 @@ class CredentialManager:
             else:
                 record(account, text, "", env_name)
 
-        # 2. The combined variable, if present. Per-account entries win, so a
-        #    project can override one account without rewriting the whole map.
+        # The combined variable. Per-account entries win, so a project can
+        # override one account without rewriting the whole map.
         combined = os.environ.get(f"{self._STRIPE_PREFIX.rstrip('_')}"
                                   f"{self._STRIPE_SUFFIX}")
         if combined and combined.strip():
@@ -886,10 +695,9 @@ class CredentialManager:
         """
         Check a Stripe key's shape before anything tries to use it.
 
-        ⚠ The length check is the one that earns its keep: **a key truncated on
-        copy/paste is rejected by Stripe with the same 401 as a revoked one**, and
-        nothing downstream points at the paste. A real key runs to about 107
-        characters.
+        The length check catches a key cut short when it was pasted, which Stripe
+        rejects with the same 401 as a revoked one. A full key is about 107 characters;
+        anything under 80 is refused.
         """
         if not key:
             raise CredentialError(f"{source}: account {account!r} has an empty key")
@@ -908,20 +716,9 @@ class CredentialManager:
 
     def get_stripe_credentials(self) -> Dict[str, str]:
         """
-        Get Stripe API keys as a map of account name -> key.
+        Get Stripe API keys as a dict of account name -> key.
 
-        A thin view over :meth:`get_stripe_accounts` for callers that do not need
-        the ``api_name``.
-
-        Returns:
-            Dict of account name -> API key
-
-        Raises:
-            CredentialError: If no Stripe credential is set or one is malformed
-
-        Examples:
-            >>> sorted(CredentialManager().get_stripe_credentials())
-            ['c3', 'c4']
+        The same as :meth:`get_stripe_accounts`, without the ``api_name``.
         """
         return {name: rec["key"]
                 for name, rec in self.get_stripe_accounts().items()}
@@ -930,11 +727,8 @@ class CredentialManager:
         """
         Get Snowflake connection settings and password.
 
-        Snowflake is the one connector here that needs a handful of non-secret
-        connection settings alongside its password, and the established layout
-        across every CCEF project keeps them as separate variables rather than one
-        JSON blob — which is also what lets ``--reseed-credentials`` rotate the
-        password without touching the rest:
+        The settings are separate variables, not one JSON blob, so the password can be
+        rotated without touching the rest::
 
             SNOWFLAKE_ACCOUNT=gptulaf-cmnc_reader
             SNOWFLAKE_USER=...
@@ -944,16 +738,12 @@ class CredentialManager:
             SNOWFLAKE_SCHEMA=ROI
             SNOWFLAKE_CREDENTIALS_PASSWORD=...
 
-        Only the password is required here. The connector applies defaults and
-        decides which of the rest it cannot proceed without, so that the error names
-        the specific missing setting.
+        Only the password is required here. The connector applies defaults and reports
+        any other setting it needs.
 
         Returns:
             Dict with 'password' plus whichever of 'account', 'user', 'role',
             'warehouse', 'database' and 'schema' are set
-
-        Raises:
-            CredentialError: If SNOWFLAKE_CREDENTIALS_PASSWORD is missing
         """
         settings: Dict[str, str] = {
             "password": str(self.get_credential("SNOWFLAKE_CREDENTIALS")),
@@ -968,19 +758,12 @@ class CredentialManager:
         """
         Get Tatango (MomoGood) Messaging API v2 credentials.
 
-        Tatango authenticates with HTTP Basic where the username is the
-        Tatango **login email** and the password is the API key, so this
-        reads two credentials:
-
-        - ``TATANGO_LOGIN_EMAIL_PASSWORD`` — the login email (not a
-          secret, but carried as a credential for Civis compatibility)
-        - ``TATANGO_API_KEY_PASSWORD`` — the API key
+        Tatango uses HTTP Basic auth with the **login email** as the username and the API
+        key as the password, read from ``TATANGO_LOGIN_EMAIL_PASSWORD`` and
+        ``TATANGO_API_KEY_PASSWORD``.
 
         Returns:
-            Dict with 'email' and 'api_key' keys
-
-        Raises:
-            CredentialError: If either credential is missing
+            Dict with 'email' and 'api_key'
         """
         return {
             "email": str(self.get_credential("TATANGO_LOGIN_EMAIL")),
@@ -988,19 +771,15 @@ class CredentialManager:
         }
 
     def clear_cache(self) -> None:
-        """Clear the credentials cache. Useful for testing or credential rotation."""
+        """Clear the credentials cache, for tests or after rotating a credential."""
         self._credentials_cache.clear()
         logger.debug("Credentials cache cleared")
 
     def has_credential(self, name: str) -> bool:
         """
-        Check if a credential exists without raising an error.
+        ⚠ Always returns True, even when the credential is not set.
 
-        Args:
-            name: The credential name to check
-
-        Returns:
-            True if the credential exists, False otherwise
+        To test for one, use ``get_credential(name, required=False) is not None``.
         """
         try:
             self.get_credential(name, required=False)
@@ -1009,21 +788,14 @@ class CredentialManager:
             return False
 
 
-# Global singleton instance
 _credential_manager = CredentialManager()
 
 
 def get_credential(name: str, required: bool = True, is_json: bool = False) -> Optional[Any]:
     """
-    Convenience function to get a credential using the global manager.
+    Get a credential from the shared manager.
 
-    Args:
-        name: The credential name (e.g., 'AIRTABLE_API_KEY')
-        required: Whether the credential is required
-        is_json: Whether to parse as JSON
-
-    Returns:
-        The credential value
+    See :meth:`CredentialManager.get_credential`.
 
     Examples:
         >>> from ccef_connections.core.credentials import get_credential

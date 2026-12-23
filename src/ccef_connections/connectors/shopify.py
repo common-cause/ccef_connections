@@ -1,37 +1,28 @@
 """
-Shopify connector for CCEF connections library.
+Shopify connector: read a store's orders through the GraphQL Admin API, using only
+``requests``.
 
-Read access to a store's **orders** through the GraphQL Admin API, using direct HTTP via
-the requests library -- no Shopify SDK, so this connector needs only the base install.
-Built for roi-gift-processing's "Gift Processing - Shopify" (the online store since
-October 2026), replacing the Orders CSV export Joe downloaded by hand.
+- **Auth is the client credentials grant** of a Dev Dashboard app. The Client ID and
+  secret are exchanged for a token that lasts 24 hours; there is no long-lived token. The
+  app and the store must belong to the **same Shopify organization**, or the exchange
+  fails with ``shop_not_permitted``.
+- **Without the ``read_all_orders`` scope only orders created in the last 60 days are
+  visible.** CCEF's app could not be given it, so a caller that needs history must read
+  daily and keep its own copy. :attr:`ShopifyConnector.reads_all_orders` says which you
+  have.
+- **Customer fields need "protected customer data" access** on the app. Without it,
+  ``email``, names and addresses come back null with no error.
+- **Rate limits are by query COST**, not request count, with one allowance per app and
+  store that refills over time. Cost is roughly page_size x the size of a nested
+  connection (line items), so keep ``page_size`` small. Running out is a ``THROTTLED``
+  error inside an HTTP 200, raised here as RateLimitError.
+- **Timestamps are UTC ISO strings** (``2026-11-05T01:43:27Z``). The Orders export shows
+  the store's local date.
 
-⚠ **Auth is the client credentials grant** (Dev Dashboard apps, since Shopify stopped
-new legacy custom apps on 2026-01-01). The app's Client ID and secret are exchanged at
-``/admin/oauth/access_token`` for a token that lasts **24 hours**; there is no long-lived
-token to copy. It only works when the app and the store belong to the **same Shopify
-organization** -- otherwise the exchange fails with ``shop_not_permitted``.
-
-⚠ **Without ``read_all_orders`` only the last 60 days of orders are visible** (by creation
-date). CCEF's app could not be given that scope (2026-11-13), so a caller that needs
-history must keep its own copy and read daily. :attr:`ShopifyConnector.reads_all_orders`
-says which you have.
-
-⚠ **Customer fields need "protected customer data" access** on the app. Without it,
-``email``, names and addresses come back null with no error.
-
-⚠ **Rate limits are by query COST**, not request count: a leaky bucket per app and store.
-An empty bucket is a ``THROTTLED`` error inside an HTTP 200, raised here as
-RateLimitError and retried. Keep ``page_size`` small when a query nests a connection
-(line items): a query's cost is roughly page_size x nested first.
-
-⚠ **Timestamps are UTC ISO strings** (``2026-11-05T01:43:27Z``). The store's local date
-(what the Orders export shows) needs converting.
-
-Field notes (verified 2026-11-13 against the CCEF store, all 22 own orders):
-    legacyResourceId                the export's "Id"
-    name                            the export's "Name" (#CC1001)
-    transactions[].paymentId        the export's "Payment Reference" (r...)
+How fields map to the Orders CSV export:
+    legacyResourceId                "Id"
+    name                            "Name" (#CC1001)
+    transactions[].paymentId        "Payment Reference" (r...)
     paymentGatewayNames             ["shopify_payments"], or ["manual"] on orders copied in
 """
 
@@ -51,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 API_VERSION = "2025-10"
 ALL_ORDERS_SCOPE = "read_all_orders"
-# Nested connections are paged inside the order when they overflow this.
+# Line items per order in the main query. Orders with more are paged to the end.
 LINE_ITEMS_FIRST = 50
 
 DateLike = Union[date, datetime, str]
@@ -60,7 +51,7 @@ _MONEY = "shopMoney { amount currencyCode }"
 _ADDRESS = ("name firstName lastName company address1 address2 city province provinceCode "
             "zip country countryCodeV2 phone")
 
-# Everything the Orders export carries that a gift process uses, and a little more.
+# Everything a gift process uses from the Orders export, and a little more.
 ORDER_FIELDS = f"""
     id legacyResourceId name number email phone
     createdAt processedAt updatedAt cancelledAt cancelReason closedAt test
@@ -87,7 +78,7 @@ LINE_ITEM_FIELDS = (f"name title variantTitle quantity sku vendor requiresShippi
                     f"totalDiscountSet {{ {_MONEY} }}")
 
 
-# ── Order helpers (pure; no connection needed) ───────────────────────────
+# Order helpers: pure functions, no connection needed.
 
 def money(block: Optional[Dict[str, Any]]) -> Decimal:
     """A money set (``{"shopMoney": {"amount": ...}}``) or bag as a Decimal; absent -> 0."""
@@ -143,6 +134,8 @@ class ShopifyConnector(BaseConnection):
 
         SHOPIFY_API_KEY_PASSWORD={"shop":"<myshopify name>","client_id":"...","client_secret":"..."}
 
+    Call :meth:`connect` before reading: methods do not connect on their own.
+
     Examples:
         >>> shop = ShopifyConnector()
         >>> shop.connect()                      # warns when read_all_orders is missing
@@ -166,8 +159,6 @@ class ShopifyConnector(BaseConnection):
         self._token_expires: float = 0.0
         self.scopes: List[str] = []
 
-    # ── Connection lifecycle ──────────────────────────────────────────
-
     @property
     def shop(self) -> str:
         if not self._creds:
@@ -176,7 +167,7 @@ class ShopifyConnector(BaseConnection):
 
     @property
     def reads_all_orders(self) -> bool:
-        """False: only orders created in the last 60 days are visible (see the module note)."""
+        """False when only orders created in the last 60 days are visible."""
         return ALL_ORDERS_SCOPE in self.scopes
 
     def connect(self) -> None:
@@ -184,6 +175,7 @@ class ShopifyConnector(BaseConnection):
         Load the credential and get an access token.
 
         Raises:
+            CredentialError: If the credential is missing or malformed
             AuthenticationError: If Shopify refuses the exchange (``shop_not_permitted``:
                 the app and store are in different organizations).
             ConnectionError: If Shopify is unreachable
@@ -211,8 +203,6 @@ class ShopifyConnector(BaseConnection):
             logger.warning("Shopify health check failed: %s", exc)
             return False
 
-    # ── Plumbing ──────────────────────────────────────────────────────
-
     def _refresh_token(self) -> None:
         if not self._creds:
             raise AuthenticationError("Shopify connector is not connected -- call connect() first.")
@@ -239,7 +229,7 @@ class ShopifyConnector(BaseConnection):
             raise err
         body = resp.json()
         self._token = body["access_token"]
-        # Refresh a minute early rather than learn about expiry from a 401 mid-walk.
+        # Refresh a minute early, so a token doesn't expire during a multi-page read.
         self._token_expires = time.time() + int(body.get("expires_in", 0)) - 60
         self.scopes = [s.strip() for s in str(body.get("scope", "")).split(",") if s.strip()]
 
@@ -251,11 +241,11 @@ class ShopifyConnector(BaseConnection):
     @retry_shopify_operation
     def graphql(self, query: str, variables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
-        One GraphQL Admin API call -> its ``data``.
+        Make one GraphQL Admin API call and return its ``data``.
 
         Raises:
             AuthenticationError: 401 or 403, or an ACCESS_DENIED error (a missing scope)
-            RateLimitError: 429, or a THROTTLED error (retried)
+            RateLimitError: 429, or a THROTTLED error, after 5 attempts
             ConnectionError: any other error status or GraphQL error, or an unreachable API
         """
         url = f"https://{self.shop}.myshopify.com/admin/api/{self.api_version}/graphql.json"
@@ -294,8 +284,6 @@ class ShopifyConnector(BaseConnection):
         return (f"available {st.get('currentlyAvailable')} of {st.get('maximumAvailable')}, "
                 f"restoring {st.get('restoreRate')}/s") if st else "no throttle status"
 
-    # ── Reads ─────────────────────────────────────────────────────────
-
     def orders(self, query: Optional[str] = None, *,
                created_since: Optional[DateLike] = None,
                updated_since: Optional[DateLike] = None,
@@ -303,18 +291,20 @@ class ShopifyConnector(BaseConnection):
         """
         Every order matching a search, oldest first, with ORDER_FIELDS.
 
-        Args:
-            query: A Shopify order search string (``financial_status:paid``...); combined
-                with the date arguments by AND. See :func:`order_search`.
-            created_since: Orders created on or after this (a date is the store's day
-                boundary, as Shopify reads it).
-            updated_since: Orders changed on or after this: what a daily sync wants, since a
-                refund or cancellation updates an old order.
-            page_size: Orders per request. Each carries up to LINE_ITEMS_FIRST line items,
-                so keep it small; Shopify refuses a query costing over 1000.
+        Without read_all_orders, orders created over 60 days ago are left out silently.
 
-        Each order's ``lineItems`` is flattened to a list of line item dicts, fetched in full
-        even past LINE_ITEMS_FIRST. ⚠ Without read_all_orders, nothing older than 60 days.
+        Args:
+            query: A Shopify order search string (``financial_status:paid``...), ANDed
+                with the date arguments. See :func:`order_search`.
+            created_since: Orders created on or after this. Shopify reads a plain date as
+                the start of the store's day.
+            updated_since: Orders changed on or after this. A daily sync wants this one,
+                since a refund or cancellation updates an old order.
+            page_size: Orders per request. Keep it small: Shopify refuses a query costing
+                over 1000, and each order carries up to LINE_ITEMS_FIRST line items.
+
+        Returns:
+            Order dicts. ``lineItems`` is a plain list of all the order's line items.
         """
         search = order_search(created_since, updated_since, query)
         gql = ("query($first: Int!, $after: String, $q: String) {"
@@ -351,7 +341,7 @@ class ShopifyConnector(BaseConnection):
             after = li["pageInfo"]["endCursor"]
 
     def orders_count(self, query: Optional[str] = None) -> int:
-        """How many orders match a search (all visible orders when None)."""
+        """How many visible orders match a search, or all of them when None."""
         data = self.graphql("query($q: String) { ordersCount(query: $q, limit: null) { count } }",
                             {"q": query})
         return int(data["ordersCount"]["count"])

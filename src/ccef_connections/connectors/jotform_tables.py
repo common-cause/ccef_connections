@@ -1,43 +1,28 @@
 """
-Jotform Tables connector for CCEF connections library.
+Jotform Tables connector: read a Jotform **Table its owner has shared by link**
+(``https://www.jotform.com/tables/<id>``), with no account and no API key. It is for a
+partner's form, where the shared link is the only access we have.
 
-Read-only access to a Jotform **Table that its owner has shared by link** —
-the ``https://www.jotform.com/tables/<id>`` page — with no account and no API
-key. Built for a partner's form (TN's Election Day Incident Report, 2026-10-30)
-where the form belongs to someone else and the only access we have is the
-link they handed around.
+**These endpoints are undocumented and can change without notice.** They are the ones the
+Tables web app calls. Jotform's documented API (``api.jotform.com``) needs the OWNER's key.
 
-🚨 These are the endpoints the Tables web app itself calls, not Jotform's
-documented API (``api.jotform.com``, which needs the OWNER's key). They are
-undocumented and can change without notice. Everything below was verified
-live 2026-10-30 against a link-shared table, signed out:
-
-- **A guest session is required.** ``GET /tables/<id>`` 302s to itself once
-  to set ``guest`` and ``JOTFORM_SESSION`` cookies, then serves the app. The
-  data calls are refused without those cookies.
-- **Every data call is scoped through the shared table**:
-  ``/API/sheets/<tableID>/<path>``. The same path WITHOUT that prefix
-  (``/API/form/<id>/submissions``, ``/API/sheet/<id>/view/<id>/rows``) answers
-  ``401 You're not authorized``: the link share authorises reads *through
-  the table*, not the form. The app's own request layer adds the prefix.
+- **A guest session is required.** Loading ``/tables/<id>`` sets the ``guest`` and
+  ``JOTFORM_SESSION`` cookies, and data calls are refused without them.
+- **Every data call goes through the shared table**: ``/API/sheets/<tableID>/<path>``.
+  The same path without that prefix answers ``401 You're not authorized``, because the
+  link shares the table, not the form.
 - **A Referer from jotform.com is required.** Without one every call answers
-  ``200 text/plain "Cross-Site Requests not allowed!"`` — not JSON, not an
-  error status.
-- **Errors arrive twice.** The envelope is ``{"responseCode", "message",
-  "content", "resultSet"}`` and ``responseCode`` can disagree with the HTTP
-  status, so ``_request`` checks both.
-- **The default view of a table has the table's own id** (the form id), so
-  rows are ``/sheet/<id>/view/<id>/rows``.
-- ``created_at`` is a naive ``YYYY-MM-DD HH:MM:SS`` in the form owner's
-  account timezone — **America/New_York** on the table this was built for
-  (the newest row was 4 h behind UTC in EDT). It is not in the payload;
-  callers must know it.
-- ``filter={"created_at:gt": "..."}`` works server-side, as on the official
-  API, and rows come back newest first. Paging is ``limit``/``offset``.
+  ``200 text/plain "Cross-Site Requests not allowed!"``.
+- **Check both statuses.** The envelope is ``{"responseCode", "message", "content",
+  "resultSet"}``, and ``responseCode`` can disagree with the HTTP status.
+- **A table's default view has the table's own id**, which is also the form id.
+- ``created_at`` is ``YYYY-MM-DD HH:MM:SS`` with no zone. It is in the form owner's
+  account timezone, which the payload does not give; the caller must know it. It is
+  America/New_York on the table this was built for (TN's Election Day Incident Report).
 
-Answers are keyed by question id (``"17"``), each ``{"answer": ...}``. A
-checkbox answer is a list, or a dict ``{"0": opt, "1": opt, "other": text}``
-when the respondent wrote in "Other".
+Answers are keyed by question id (``"17"``), each ``{"answer": ...}``. A checkbox answer is
+a list, or a dict ``{"0": opt, "1": opt, "other": text}`` when the respondent wrote in
+"Other".
 """
 
 import json
@@ -54,14 +39,14 @@ logger = logging.getLogger(__name__)
 
 JOTFORM_BASE = "https://www.jotform.com"
 
-# What the Tables app sends. ARCHIVED and DELETED rows are the owner's trash.
+# The filter the Tables app sends. ARCHIVED and DELETED rows are the owner's trash.
 LIVE_ROWS = {"status:ne": ["ARCHIVED", "DELETED"]}
 
-# The app's own page size, and the most the endpoint returns per call.
+# The app's own page size, and the most rows the endpoint returns per call.
 PAGE_SIZE = 1000
 
-# Retry rate limiting and nothing else (see core/retry.py): a 401 here means
-# the link was revoked, and retrying it only delays saying so.
+# Retry only rate limiting. A 401 here means the link was revoked, and retrying delays
+# saying so.
 _retry_429 = retry_with_backoff(max_attempts=4, min_wait=2.0, max_wait=30.0,
                                 exceptions=(RateLimitError,))
 
@@ -69,6 +54,10 @@ _retry_429 = retry_with_backoff(max_attempts=4, min_wait=2.0, max_wait=30.0,
 class JotformTablesConnector(BaseConnection):
     """
     Jotform Tables connector (read-only, link-shared tables, no credential).
+
+    ``table_id`` is the id in the ``/tables/<id>`` URL. Methods connect on first use. They
+    raise AuthenticationError if the table is not shared by link (or no longer is),
+    RateLimitError on 429 (after 4 attempts), and ConnectionError on any other failure.
 
     Examples:
         >>> jt = JotformTablesConnector()
@@ -78,15 +67,13 @@ class JotformTablesConnector(BaseConnection):
     """
 
     def __init__(self) -> None:
-        """Initialize the Jotform Tables connector."""
         super().__init__()
         self._session: Optional[requests.Session] = None
         self._opened: set = set()
 
     def connect(self) -> None:
         """
-        Start a session. No credential is involved and no call is made; the
-        guest session for a table is opened on first use.
+        Start a session. Makes no call; a table's guest session is opened on first use.
         """
         self._session = requests.Session()
         self._session.headers["User-Agent"] = "ccef-connections (JotformTablesConnector)"
@@ -95,7 +82,6 @@ class JotformTablesConnector(BaseConnection):
         logger.info("Jotform Tables session started")
 
     def disconnect(self) -> None:
-        """Close the session."""
         if self._session is not None:
             self._session.close()
         self._session = None
@@ -104,10 +90,8 @@ class JotformTablesConnector(BaseConnection):
         logger.debug("Disconnected from Jotform Tables")
 
     def health_check(self) -> bool:
-        """True when a session exists."""
+        """Whether a session exists. Makes no call."""
         return bool(self._is_connected and self._session is not None)
-
-    # ── Internal helpers ──────────────────────────────────────────────
 
     def _ensure_connected(self) -> None:
         if not self._is_connected or self._session is None:
@@ -137,12 +121,11 @@ class JotformTablesConnector(BaseConnection):
         GET ``/API/sheets/<table_id><path>`` and return the whole envelope.
 
         Raises:
-            AuthenticationError: HTTP or envelope 401/403 — the table is not
+            AuthenticationError: HTTP or envelope 401/403: the table is not
                 shared by link, or the link was revoked
-            RateLimitError: On HTTP or envelope 429
-            ConnectionError: Any other failure, a non-JSON body (including the
-                "Cross-Site Requests not allowed!" refusal), or a non-200
-                envelope
+            RateLimitError: HTTP or envelope 429
+            ConnectionError: Any other failure, including an envelope error code
+                or a non-JSON body
         """
         self._open(table_id)
         url = f"{JOTFORM_BASE}/API/sheets/{table_id}{path}"
@@ -177,8 +160,6 @@ class JotformTablesConnector(BaseConnection):
             raise ConnectionError(
                 f"Jotform Tables returned a non-JSON body on {path}: {resp.text[:200]}")
         return body
-
-    # ── Reads ─────────────────────────────────────────────────────────
 
     @_retry_429
     def get_questions(self, table_id: str) -> Dict[str, Dict[str, Any]]:
@@ -221,8 +202,10 @@ class JotformTablesConnector(BaseConnection):
             table_id: The id in the ``/tables/<id>`` URL
             created_after: ``"YYYY-MM-DD HH:MM:SS"`` in the owner's account
                 timezone; only rows created after it are returned
-            view_id: Defaults to the table's own id, its default view
-            page_size: Rows per request
+            view_id: Defaults to the table's default view
+            page_size: Rows per request, at most 1000. The endpoint returns no
+                more than that, and a short page ends the loop, so a larger
+                value silently drops rows.
 
         Returns:
             Submission dicts with ``id``, ``form_id``, ``created_at``,

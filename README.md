@@ -651,7 +651,7 @@ roi.update_pledge(donor_id, new_pledge["pledge_id"], origination_code="AHQ000MSW
 phones = roi.list_phones(donor_id)
 roi.create_phone(
     donor_id,
-    phone_number="7813968787",     # digits only, no punctuation
+    phone_number="20255501247",     # digits only, no punctuation
     phone_type_code="CELL_1",
     ok_to_use="Y",
     bad_phone_number="N",
@@ -1901,7 +1901,7 @@ Action Network uses the OSDI/HAL+JSON format. All responses are dicts with a con
         {"postal_code": "20001", "country": "US", "region": "DC", ...}
     ],
     "phone_numbers": [
-        {"number": "2025551234", "number_type": "Mobile", "primary": True}
+        {"number": "2025550123", "number_type": "Mobile", "primary": True}
     ],
     "custom_fields": {
         "district": "DC-01",

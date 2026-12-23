@@ -1,44 +1,34 @@
 """
 Render connector for CCEF connections library.
 
-Render hosts our internal Flask tools (the first is ep-roving's director
-review UI). This is the transport layer for its REST API: services and their
-lifecycle, deploys, app/request/build logs, the event timeline, metrics,
-custom domains, and environment variables — the things you would otherwise
-click through the dashboard for.
+Render hosts our internal Flask tools and webhook receivers. This is the
+transport layer for its REST API: services and their lifecycle, deploys, logs,
+the event timeline, metrics, custom domains and environment variables.
 
-Two design points worth understanding before using the write methods.
+Two things to understand first:
 
-**The event log is the only place a crash is recorded.** An OOM kill does not
-fail a deploy and does not mark a service unhealthy: Render restarts the
-instance, the health check passes, and the dashboard goes back to green. The
-deploy list, the service record and the log stream all look normal afterwards.
-``list_events`` is where ``server_failed`` / ``oomKilled`` lives, and
-``peak_memory`` is the number that says whether it is about to happen again.
+**The event log is the only place a crash is recorded.** After an OOM kill,
+Render restarts the instance, the health check passes, and the deploy list,
+service record and logs all look normal. ``list_events`` is where
+``server_failed`` / ``oomKilled`` appears, and ``peak_memory`` shows how close
+the service is to the next one.
 
-The design point worth understanding before using the write methods:
+**A Render Blueprint (``render.yaml``) and this API both write the same state,
+and the Blueprint wins.** An env var declared there with a literal ``value:`` is
+re-applied on every sync, so a value written here is silently reverted at the
+next push to the deploy branch. Vars declared ``sync: false``, and vars the
+Blueprint does not mention, are preserved and safe to write here.
 
-**A Render Blueprint (``render.yaml``) and this API are two writers to the
-same state, and the Blueprint wins.** An env var declared in the Blueprint with
-a literal ``value:`` is re-applied on every sync, so a value PATCHed here is
-silently reverted the next time anyone pushes to the deploy branch — attached
-to an unrelated commit, days later. Vars declared ``sync: false``, and vars the
-Blueprint does not mention at all, are preserved by Render and are safe to
-write here.
-
-Pass ``blueprint_path`` to the constructor and the connector enforces that
-distinction for you: writes to Blueprint-owned keys raise ``WriteError``
-naming the file to edit instead. Use it in any project that has a
-``render.yaml``; leave it unset only for services created outside a Blueprint.
+Pass ``blueprint_path`` in any project that has a ``render.yaml``, and writes to
+Blueprint-owned env vars raise ``WriteError`` instead:
 
     >>> with RenderConnector(blueprint_path="render.yaml") as render:
     ...     svc = render.find_service("ep-roving-review")
     ...     render.set_env_var(svc["id"], "SECRET_KEY", new_key)   # sync:false — ok
     ...     render.set_env_var(svc["id"], "APP_BASE_URL", host)    # raises WriteError
 
-Credentials follow the {NAME}_PASSWORD convention: RENDER_API_KEY_PASSWORD.
-Note that Render API keys are workspace-wide and unscoped — there is no
-read-only or per-service key — so the key is the blast radius.
+Credentials: RENDER_API_KEY_PASSWORD. Render API keys are workspace-wide; there
+is no read-only or per-service key.
 """
 
 import logging
@@ -61,9 +51,8 @@ logger = logging.getLogger(__name__)
 
 RENDER_API_BASE = "https://api.render.com/v1"
 
-# Render wraps each item in a list response under a singular key alongside the
-# pagination cursor: [{"service": {...}, "cursor": "..."}, ...]. The key
-# differs per endpoint, so _paginate takes it as an argument.
+# List responses wrap each item under a singular key next to the pagination
+# cursor: [{"service": {...}, "cursor": "..."}, ...]. The key differs per endpoint.
 _ITEM_KEYS = {
     "services": "service",
     "deploys": "deploy",
@@ -74,23 +63,18 @@ _ITEM_KEYS = {
     "blueprints": "blueprint",
 }
 
-# Render keeps 30 days of logs and caps a single /logs query at 1000 entries
-# (1001+ is a 400, and a startTime older than 30 days is a 400 — both verified
-# against the live API 2026-09-15, neither documented as a number).
+# Render answers 400 to a /logs query for more than 1000 entries or with a
+# startTime older than 30 days. Neither limit is documented as a number.
 LOG_MAX_LIMIT = 1000
 LOG_RETENTION_DAYS = 30
 
-# The log endpoints scan a time window rather than fetch a record, and are
-# markedly slower than the rest of the API — /logs/values in particular has been
-# measured past 30s on a service with a week of request logs. A read timeout
-# there surfaces as a bare ReadTimeout that reads like the API is down, so they
-# get their own, longer budget.
+# The log endpoints scan a time window and can take longer than 30s, especially
+# /logs/values, so they get a longer timeout than other calls.
 DEFAULT_TIMEOUT = 30
 LOG_QUERY_TIMEOUT = 90
 
-# Metric series available from /metrics/{name}. The -limit pair is what makes
-# the others legible: memory alone is a number, memory against memory-limit is
-# how close the service is to being OOM-killed.
+# Metric series available from /metrics/{name}. Read a usage metric against its
+# -limit series: memory near memory-limit means an OOM kill is close.
 METRIC_NAMES = (
     "cpu",
     "cpu-limit",
@@ -105,8 +89,8 @@ METRIC_NAMES = (
     "disk-capacity",
 )
 
-# Service states that mean "a deploy is mid-flight", for callers deciding
-# whether it is safe to start another.
+# Deploy statuses that mean a deploy is mid-flight, for callers deciding whether
+# it is safe to start another.
 IN_FLIGHT_DEPLOY_STATUSES = frozenset({
     "created",
     "queued",
@@ -120,9 +104,12 @@ class RenderConnector(BaseConnection):
     """
     Render connector for managing services, deploys, domains and env vars.
 
-    Read methods are safe to call freely (Render allows 400 GETs/minute).
-    Writes are rate-limited far more tightly — 30/minute, and 10/minute per
+    Render allows 400 GETs/minute, but only 30 writes/minute, and 10/minute per
     service for deploys.
+
+    A 404 is not raised. Single-object reads return None, lists come back empty,
+    and the methods that return True (restart, suspend, resume, scale, cancel,
+    verify, delete) return True for an unknown ID as well.
 
         >>> with RenderConnector() as render:
         ...     svc = render.find_service("ep-roving-review")
@@ -133,10 +120,9 @@ class RenderConnector(BaseConnection):
         credential_name: Credential to read the API key from. The env var is
             {credential_name}_PASSWORD. Default: RENDER_API_KEY.
         blueprint_path: Path to the project's ``render.yaml``. When set,
-            ``set_env_var`` refuses to write any key the Blueprint declares
-            with a literal ``value:``, because Render would revert it on the
-            next Blueprint sync. Strongly recommended for Blueprint-managed
-            services.
+            ``set_env_var`` and ``delete_env_var`` refuse any key the Blueprint
+            declares with a literal ``value:``. If the file does not exist,
+            nothing is guarded and only a warning is logged.
         owner_id: Pin the workspace (``tea-...``). Only needed when the key
             reaches more than one; otherwise it is discovered once and cached.
         timeout: Read timeout in seconds for ordinary calls (default 30). Log
@@ -223,9 +209,9 @@ class RenderConnector(BaseConnection):
         timeout: Optional[int] = None,
     ) -> Optional[Any]:
         """
-        Central HTTP method with auth headers and standard error mapping.
+        Send one API request, with auth headers and standard error mapping.
 
-        Returns parsed JSON, or None for 204/404.
+        Returns parsed JSON, or None for 204 and 404.
 
         Args:
             method: HTTP method.
@@ -233,14 +219,11 @@ class RenderConnector(BaseConnection):
             params: Query parameters.
             json_body: JSON request body.
             timeout: Read timeout in seconds. Defaults to the connector's
-                ``timeout``; the log endpoints override it with
-                ``LOG_QUERY_TIMEOUT`` because they scan a time range rather
-                than read a record and can genuinely take most of a minute.
+                ``timeout``.
 
         Raises:
             AuthenticationError: For 401/403
-            RateLimitError: For 429, with retry_after derived from
-                Ratelimit-Reset (a UTC epoch timestamp, not a delta)
+            RateLimitError: For 429, with ``retry_after`` in seconds
             ConnectionError: For other 4xx/5xx or network failures
         """
         if not self._is_connected and not self._api_key:
@@ -289,25 +272,18 @@ class RenderConnector(BaseConnection):
         page_size: int = 100,
     ) -> Iterator[Dict[str, Any]]:
         """
-        Walk a cursor-paginated list endpoint, unwrapping each item.
+        Walk a cursor-paginated list endpoint, yielding each unwrapped item.
 
-        Render caps `limit` at 100 per page and returns the cursor on each
-        item rather than once per page, so the cursor to continue from is the
-        last item's.
+        Render returns a cursor on every item rather than once per page, so the
+        next page continues from the last item's.
 
         Args:
             path: API path, e.g. "/services".
             item_key: The singular wrapper key, e.g. "service".
             params: Extra query parameters.
             limit: Stop after this many items overall (None = all).
-            page_size: Items per request (Render's maximum is 100). Exposed
-                so the cursor-continuation path can be exercised against a
-                collection smaller than one full page — otherwise it only
-                ever runs in production, on whichever service crosses 100
-                deploys first.
-
-        Yields:
-            The unwrapped objects.
+            page_size: Items per request (Render's maximum is 100). Exposed so
+                tests can exercise continuation on a small collection.
         """
         base: Dict[str, Any] = dict(params or {})
         page_size = max(1, min(100, page_size))
@@ -316,9 +292,8 @@ class RenderConnector(BaseConnection):
         yielded = 0
 
         while True:
-            # A fresh dict per request rather than mutating one across the
-            # loop: a caller (or a test double) that holds onto the params it
-            # was handed would otherwise see it change underneath them.
+            # A fresh dict per request, so a caller or test double holding the
+            # earlier params does not see them change.
             query = dict(base)
             if cursor:
                 query["cursor"] = cursor
@@ -349,43 +324,24 @@ class RenderConnector(BaseConnection):
         Args:
             name: Filter by service name (Render matches on prefix).
             limit: Maximum services to return.
-
-        Returns:
-            A list of service objects.
         """
         params = {"name": name} if name else None
         return list(self._paginate("/services", _ITEM_KEYS["services"], params, limit))
 
     @retry_render_operation
     def get_service(self, service_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Retrieve one service by ID.
-
-        Args:
-            service_id: The Render service ID (``srv-...``).
-
-        Returns:
-            The service object, or None if it does not exist.
-        """
+        """Return one service by ID (``srv-...``), or None if it does not exist."""
         return self._request("GET", f"/services/{service_id}")
 
     def find_service(self, name: str) -> Dict[str, Any]:
         """
-        Resolve a service by its exact name.
+        Return the service with this exact name.
 
-        Service IDs are opaque (``srv-d1abc...``) and nobody remembers them,
-        but names are what's in render.yaml and in everyone's head. Render's
-        name filter matches on prefix, so this re-filters for an exact match —
-        otherwise "ep-roving" would ambiguously match "ep-roving-review".
-
-        Args:
-            name: Exact service name, e.g. "ep-roving-review".
-
-        Returns:
-            The service object.
+        Render's own name filter matches on prefix, so "ep-roving" would also match
+        "ep-roving-review"; this re-filters for an exact match.
 
         Raises:
-            ConnectionError: If no service (or more than one) matches exactly.
+            ConnectionError: If no service, or more than one, matches exactly.
         """
         matches = [s for s in self.list_services(name=name) if s.get("name") == name]
         if not matches:
@@ -407,11 +363,11 @@ class RenderConnector(BaseConnection):
 
         Args:
             service_id: The Render service ID.
-            limit: Maximum deploys to return. Default 20.
+            limit: Maximum deploys to return (default 20, None = all).
 
         Returns:
-            A list of deploy objects. Each carries ``status`` — one of
-            ``created``, ``build_in_progress``, ``update_in_progress``,
+            A list of deploy objects. Each carries ``status``, one of
+            ``created``, ``queued``, ``build_in_progress``, ``update_in_progress``,
             ``live``, ``deactivated``, ``build_failed``, ``update_failed``,
             ``canceled``, ``pre_deploy_in_progress``, ``pre_deploy_failed``.
         """
@@ -422,30 +378,13 @@ class RenderConnector(BaseConnection):
         )
 
     def latest_deploy(self, service_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Return the most recent deploy, or None if the service has never deployed.
-
-        Args:
-            service_id: The Render service ID.
-
-        Returns:
-            The newest deploy object, or None.
-        """
+        """Return the most recent deploy, or None if the service has never deployed."""
         deploys = self.list_deploys(service_id, limit=1)
         return deploys[0] if deploys else None
 
     @retry_render_operation
     def get_deploy(self, service_id: str, deploy_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Retrieve one deploy.
-
-        Args:
-            service_id: The Render service ID.
-            deploy_id: The deploy ID (``dep-...``).
-
-        Returns:
-            The deploy object, or None if it does not exist.
-        """
+        """Return one deploy by ID (``dep-...``), or None if it does not exist."""
         return self._request("GET", f"/services/{service_id}/deploys/{deploy_id}")
 
     @retry_render_operation
@@ -453,10 +392,7 @@ class RenderConnector(BaseConnection):
         self, service_id: str, clear_cache: bool = False
     ) -> Dict[str, Any]:
         """
-        Trigger a new deploy of the service's current branch tip.
-
-        Note this deploys whatever the branch currently points at — it is a
-        redeploy, not a way to deploy uncommitted work.
+        Deploy the tip of the service's current branch.
 
         Args:
             service_id: The Render service ID.
@@ -467,7 +403,8 @@ class RenderConnector(BaseConnection):
             The created deploy object.
 
         Raises:
-            WriteError: If Render rejects the request.
+            WriteError: If Render returns nothing, e.g. for an unknown service.
+            ConnectionError: If Render rejects the request.
         """
         body = {"clearCache": "clear" if clear_cache else "do_not_clear"}
         result = self._request(
@@ -495,11 +432,11 @@ class RenderConnector(BaseConnection):
             poll_interval: Seconds between polls. Default 10.
 
         Returns:
-            The final deploy object. Check ``status`` — reaching a terminal
-            state is not the same as succeeding.
+            The final deploy object. Check its ``status``: a failed or canceled
+            deploy is returned, not raised.
 
         Raises:
-            ConnectionError: If the deploy vanishes or the timeout expires.
+            ConnectionError: If the deploy is not found or the timeout expires.
         """
         terminal = {
             "live",
@@ -531,18 +468,12 @@ class RenderConnector(BaseConnection):
         """
         List a service's custom domains.
 
-        Args:
-            service_id: The Render service ID.
+        Each carries ``name``, ``domainType`` (``apex`` or ``subdomain``) and
+        ``verificationStatus`` (``verified`` or ``unverified``).
 
-        Returns:
-            A list of custom-domain objects, each carrying ``name``,
-            ``domainType`` (``apex`` or ``subdomain``) and
-            ``verificationStatus`` (``verified`` or ``unverified``).
-
-            Note there is **no certificate field** — Render's API exposes DNS
-            verification only. A domain can read ``verified`` a moment before
-            its TLS certificate is actually issued, so treat a successful
-            HTTPS request to the host as the real readiness signal.
+        That status covers DNS only, and there is **no certificate field**. A domain
+        can read ``verified`` before its TLS certificate is issued, so treat a
+        successful HTTPS request to the host as the real readiness signal.
         """
         return list(
             self._paginate(
@@ -556,12 +487,9 @@ class RenderConnector(BaseConnection):
         """
         Attach a custom domain to a service.
 
-        Prefer declaring domains in ``render.yaml`` (``domains:``) where the
-        project has a Blueprint — that keeps which hosts a service answers for
-        reviewable in git. This method is for services without one, or for a
-        domain being added ahead of a Blueprint change.
-
-        Adding a domain does not configure DNS; Render does not hold the zone.
+        If the project has a Blueprint, prefer declaring domains there
+        (``domains:``), so they are reviewable in git. This does not configure DNS;
+        Render does not hold the zone.
 
         Args:
             service_id: The Render service ID.
@@ -588,19 +516,15 @@ class RenderConnector(BaseConnection):
     @retry_render_operation
     def verify_custom_domain(self, service_id: str, domain_id_or_name: str) -> bool:
         """
-        Ask Render to re-check a domain's DNS now.
-
-        Render re-checks on its own schedule; this is the "Verify" button, for
-        when you have just published the records and don't want to wait.
+        Ask Render to re-check a domain's DNS now, instead of on its own schedule.
 
         Args:
             service_id: The Render service ID.
             domain_id_or_name: The domain's ID or its hostname.
 
         Returns:
-            True if Render accepted the request. This means the check ran, not
-            that it passed — read ``verificationStatus`` from
-            ``list_custom_domains`` afterwards.
+            True. That means the check was requested, not that it passed: read
+            ``verificationStatus`` from ``list_custom_domains`` afterwards.
         """
         self._request(
             "POST",
@@ -611,14 +535,11 @@ class RenderConnector(BaseConnection):
     @retry_render_operation
     def delete_custom_domain(self, service_id: str, domain_id_or_name: str) -> bool:
         """
-        Detach a custom domain from a service.
+        Detach a custom domain from a service. Returns True.
 
         Args:
             service_id: The Render service ID.
             domain_id_or_name: The domain's ID or its hostname.
-
-        Returns:
-            True once Render has accepted the deletion.
         """
         self._request(
             "DELETE", f"/services/{service_id}/custom-domains/{domain_id_or_name}"
@@ -631,17 +552,10 @@ class RenderConnector(BaseConnection):
     @retry_render_operation
     def list_env_vars(self, service_id: str) -> List[Dict[str, Any]]:
         """
-        List a service's environment variables.
+        List a service's environment variables as ``{"key": ..., "value": ...}``.
 
-        **This returns secret values in plaintext** — Render's API does not
-        mask them. Don't log the result wholesale; compare keys, and compare
-        values only where you need to.
-
-        Args:
-            service_id: The Render service ID.
-
-        Returns:
-            A list of ``{"key": ..., "value": ...}`` objects.
+        **This returns secret values in plaintext**; Render does not mask them. Don't
+        log the result. Use ``env_var_keys`` when you only need the names.
         """
         return list(
             self._paginate(f"/services/{service_id}/env-vars", _ITEM_KEYS["env-vars"])
@@ -649,16 +563,9 @@ class RenderConnector(BaseConnection):
 
     def env_var_keys(self, service_id: str) -> set:
         """
-        Return just the set of env var keys set on a service.
+        Return the set of env var names configured on a service, without values.
 
-        The safe way to ask "is this configured?" without pulling secret
-        values into memory or a log line.
-
-        Args:
-            service_id: The Render service ID.
-
-        Returns:
-            A set of key names.
+        The values are still fetched from Render, but none reach the caller.
         """
         return {v["key"] for v in self.list_env_vars(service_id) if "key" in v}
 
@@ -669,14 +576,9 @@ class RenderConnector(BaseConnection):
 
         Setting a var triggers a redeploy of the service.
 
-        **Refuses Blueprint-owned keys** when the connector was built with
-        ``blueprint_path``. A key declared in ``render.yaml`` with a literal
-        ``value:`` is re-applied on every Blueprint sync, so a write here holds
-        only until the next push to the deploy branch and then silently
-        reverts — a failure that surfaces days later attached to an unrelated
-        commit. Change those by editing the Blueprint. Keys declared
-        ``sync: false``, and keys the Blueprint does not mention, are preserved
-        by Render and are written normally.
+        When the connector has a ``blueprint_path``, this refuses keys that
+        ``render.yaml`` declares with a literal ``value:``, because the next push
+        would silently revert them. Change those in the Blueprint.
 
         Args:
             service_id: The Render service ID.
@@ -687,7 +589,9 @@ class RenderConnector(BaseConnection):
             The updated env var object.
 
         Raises:
-            WriteError: If the key is Blueprint-owned, or Render rejects it.
+            WriteError: If the key is Blueprint-owned, or Render returns nothing,
+                e.g. for an unknown service.
+            ConnectionError: If Render rejects the request.
         """
         managed = self._blueprint_managed_keys()
         if key in managed:
@@ -710,14 +614,11 @@ class RenderConnector(BaseConnection):
     @retry_render_operation
     def delete_env_var(self, service_id: str, key: str) -> bool:
         """
-        Delete an environment variable.
+        Delete an environment variable. Returns True.
 
         Args:
             service_id: The Render service ID.
             key: The variable name.
-
-        Returns:
-            True once Render has accepted the deletion.
 
         Raises:
             WriteError: If the key is Blueprint-owned (see ``set_env_var``).
@@ -738,24 +639,18 @@ class RenderConnector(BaseConnection):
         """
         List the workspaces (Render calls them "owners") this key can reach.
 
-        Returns:
-            A list of owner objects, each with ``id`` (``tea-...`` for a team,
-            ``usr-...`` for a personal account), ``name``, ``type`` and
-            ``email``.
+        Each has ``id`` (``tea-...`` for a team, ``usr-...`` for a personal
+        account), ``name``, ``type`` and ``email``.
         """
         entries = self._request("GET", "/owners") or []
         return [e.get("owner", e) for e in entries if isinstance(e, dict)]
 
     def owner_id(self) -> str:
         """
-        The workspace id, cached for the life of the connector.
+        Return the workspace ID, cached for the life of the connector.
 
-        Needed by every log and metric query — those endpoints are scoped to a
-        workspace rather than to a service, so the service id alone is not
-        enough to ask for its own logs.
-
-        Returns:
-            The owner id.
+        Log queries are scoped to a workspace, so they need this as well as the
+        service ID.
 
         Raises:
             ConnectionError: If the key reaches no workspace, or more than one
@@ -799,35 +694,30 @@ class RenderConnector(BaseConnection):
         """
         Read a service's logs.
 
-        Three kinds of log share this one endpoint, distinguished by
-        ``log_type``, and confusing them wastes a debugging session:
+        ``log_type`` picks one of three kinds of log; omit it to get all three
+        interleaved:
 
-        * ``app`` — what the process wrote to stdout/stderr. Your own logging.
-        * ``request`` — Render's HTTP access log, one line per request, carrying
-          ``method``, ``path``, ``statusCode`` and response time. The process
-          never sees these, so a 403 rejected at the edge appears ONLY here.
-        * ``build`` — pip/npm output from a deploy's build phase.
-
-        Omitting ``log_type`` returns all three interleaved, which is usually
-        what you want when asking "what happened at 04:12".
-
-        ⚠ Retention is 30 days and a single query caps at 1000 entries; both
-        are enforced by Render with a 400, so they are validated here instead.
+        * ``app``: what the process wrote to stdout/stderr.
+        * ``request``: Render's HTTP access log, one line per request, with
+          ``method``, ``path``, ``statusCode`` and response time. A request
+          rejected at the edge never reaches the process and appears ONLY here.
+        * ``build``: pip/npm output from a deploy's build phase.
 
         Args:
-            resource: The service id (``srv-...``) whose logs to read.
+            resource: The service ID (``srv-...``) whose logs to read.
             log_type: "app", "request" or "build". None for all.
-            level: Minimum-ish severity label, e.g. "error", "warning". Note
-                this is Render's own label, not your logger's: anything a
-                container writes to stderr can arrive tagged higher than you
-                meant it.
+            level: Severity label, e.g. "error", "warning". This is Render's own
+                label, not your logger's: anything written to stderr can arrive
+                tagged higher than you meant it.
             text: Substring filter, applied server-side.
-            limit: Max entries (Render's ceiling is 1000).
-            direction: "backward" for newest-first (the default, and what you
-                want for "what just happened"), "forward" for oldest-first.
-            start_time: ISO-8601 lower bound. Must be within 30 days.
+            limit: Max entries, 1-1000. For more, page with the returned
+                ``nextStartTime``/``nextEndTime``.
+            direction: "backward" for newest first (the default) or "forward" for
+                oldest first.
+            start_time: ISO-8601 lower bound. Must be within the 30-day
+                retention; Render answers an older one with a 400.
             end_time: ISO-8601 upper bound.
-            instance: Restrict to one instance id — the way to read a single
+            instance: Restrict to one instance ID, e.g. to read a single
                 replica after a crash.
             status_code: HTTP status filter, e.g. "502". Implies request logs.
             method: HTTP method filter, e.g. "POST". Implies request logs.
@@ -836,11 +726,11 @@ class RenderConnector(BaseConnection):
         Returns:
             ``{"logs": [...], "hasMore": bool, "nextStartTime": ...,
             "nextEndTime": ...}``. Each entry carries ``message``,
-            ``timestamp`` and a ``labels`` list; ``labels_map`` is added here
-            as a flat dict because the list form is tedious to read.
+            ``timestamp``, a ``labels`` list, and ``labels_map``, the same labels
+            as a flat dict (added here).
 
         Raises:
-            ValueError: If limit or start_time is outside what Render accepts.
+            ValueError: If ``limit`` or ``direction`` is invalid.
         """
         if limit < 1 or limit > LOG_MAX_LIMIT:
             raise ValueError(
@@ -888,22 +778,18 @@ class RenderConnector(BaseConnection):
         self, resource: str, label: str, log_type: Optional[str] = None
     ) -> List[str]:
         """
-        List the values a log label actually takes for a service.
+        List the values a log label takes for a service.
 
-        The cheap way to find out what there is to filter on before filtering:
-        which instances have run, which status codes have occurred, which hosts
-        answered. An empty list means the label does not apply to this service's
-        logs, not that the query failed — ``path`` is empty unless you also pass
-        ``log_type="request"``, because only request logs carry one.
+        Use it to see what there is to filter on: which instances have run, which
+        status codes have occurred, which hosts answered. An empty list means the
+        label does not apply to these logs, not that the query failed. ``path`` is
+        empty unless you also pass ``log_type="request"``.
 
         Args:
-            resource: The service id.
+            resource: The service ID.
             label: One of "type", "level", "instance", "host", "statusCode",
                 "method", "path".
             log_type: Restrict to one log type first.
-
-        Returns:
-            The list of observed values.
         """
         params: Dict[str, Any] = {
             "ownerId": self.owner_id(),
@@ -926,23 +812,17 @@ class RenderConnector(BaseConnection):
         self, service_id: str, limit: Optional[int] = 20
     ) -> List[Dict[str, Any]]:
         """
-        A service's event timeline, newest first.
+        List a service's event timeline, newest first.
 
-        The only place Render tells you why an instance died. Types seen in
-        practice: ``build_started`` / ``build_ended``, ``deploy_started`` /
-        ``deploy_ended``, ``server_available``, and ``server_failed`` — whose
-        ``details.reason`` carries ``oomKilled`` (with the memory ceiling it hit)
-        or ``evicted``.
-
-        That last one is the reason to read this at all. An OOM kill does not
-        fail a deploy and does not mark the service unhealthy: Render restarts
-        the instance, the health check passes, the dashboard stays green, and
-        nothing in the deploy list or the service record records that it
-        happened. Only the event log does.
+        This is the only place Render records why an instance died (see the module
+        docstring). Common types: ``build_started`` / ``build_ended``,
+        ``deploy_started`` / ``deploy_ended``, ``server_available``, and
+        ``server_failed``, whose ``details.reason`` carries ``oomKilled`` (with the
+        memory ceiling it hit) or ``evicted``.
 
         Args:
             service_id: The Render service ID.
-            limit: Maximum events to return. Default 20.
+            limit: Maximum events to return (default 20, None = all).
 
         Returns:
             A list of event objects, each with ``type``, ``timestamp`` and a
@@ -957,19 +837,11 @@ class RenderConnector(BaseConnection):
     @retry_render_operation
     def list_instances(self, service_id: str) -> List[Dict[str, Any]]:
         """
-        The service's currently running instances.
+        List the service's currently running instances.
 
-        Unlike most list endpoints here this one returns bare objects rather
-        than cursor-wrapped ones, so it is not paginated.
-
-        Args:
-            service_id: The Render service ID.
-
-        Returns:
-            A list of ``{"id", "createdAt", "status", "ready"}`` objects. The
-            ``createdAt`` is when the *instance* started, which is how you spot
-            a service that has been silently restarting: an age far younger than
-            its last deploy means something killed it.
+        Each is ``{"id", "createdAt", "status", "ready"}``. ``createdAt`` is when
+        the *instance* started, so one much younger than the last deploy means
+        something killed and restarted it.
         """
         return self._request("GET", f"/services/{service_id}/instances") or []
 
@@ -988,15 +860,13 @@ class RenderConnector(BaseConnection):
         """
         Read one metric series for a resource.
 
-        Pair a usage metric with its ceiling — ``memory`` against
-        ``memory-limit``, ``cpu`` against ``cpu-limit`` — because the ceiling is
-        set by the service's plan and is the number that decides whether the fix
-        is a code change or a bigger plan.
+        Read ``memory`` against ``memory-limit`` and ``cpu`` against ``cpu-limit``.
+        The limits are set by the service's plan.
 
         Args:
-            name: A metric from ``METRIC_NAMES``. ``http-latency`` additionally
-                requires ``quantile`` (e.g. ``quantile=0.95``) as an extra.
-            resource: The service id (``srv-...``) or database id (``dpg-...``).
+            name: A metric from ``METRIC_NAMES``. ``http-latency`` also requires
+                ``quantile`` (e.g. ``quantile=0.95``) as an extra.
+            resource: The service ID (``srv-...``) or database ID (``dpg-...``).
             start_time: ISO-8601 lower bound. Defaults to Render's own window.
             end_time: ISO-8601 upper bound.
             resolution_seconds: Seconds per data point.
@@ -1005,8 +875,7 @@ class RenderConnector(BaseConnection):
         Returns:
             A list of series, each ``{"labels": [...], "unit": ..., "values":
             [{"timestamp", "value"}, ...]}``. An empty list means the metric
-            does not apply to this resource kind (``disk-usage`` on a service
-            with no disk, say) rather than an error.
+            does not apply to this resource, e.g. ``disk-usage`` with no disk.
 
         Raises:
             ValueError: If ``name`` is not a known metric.
@@ -1027,11 +896,7 @@ class RenderConnector(BaseConnection):
 
     def peak_memory(self, service_id: str, **kwargs: Any) -> Dict[str, Any]:
         """
-        Memory high-water mark against the plan's ceiling.
-
-        The single most useful number about a Render service, and the one the
-        dashboard makes hardest to get: how close it came to the limit that
-        would OOM-kill it.
+        Compare peak memory use with the limit that would OOM-kill the service.
 
         Args:
             service_id: The Render service ID.
@@ -1039,7 +904,7 @@ class RenderConnector(BaseConnection):
 
         Returns:
             ``{"peak_bytes", "limit_bytes", "pct_of_limit", "samples"}``.
-            ``pct_of_limit`` is None when no limit series came back.
+            ``pct_of_limit`` is None when either series came back empty.
         """
         used = self.metrics("memory", service_id, **kwargs)
         ceiling = self.metrics("memory-limit", service_id, **kwargs)
@@ -1072,16 +937,10 @@ class RenderConnector(BaseConnection):
         """
         Restart a service's instances without rebuilding.
 
-        The right tool when the code is fine and the process is not — a wedged
-        thread pool, a leaked connection, a stuck consumer. It does not redeploy,
-        so it cannot pick up a new commit; use ``trigger_deploy`` for that.
-
-        Args:
-            service_id: The Render service ID.
+        It does not pick up a new commit; use ``trigger_deploy`` for that.
 
         Returns:
-            True once Render has accepted the restart. There is a gap between
-            acceptance and the new instance being ready — watch
+            True. The new instance is not ready yet at that point; watch
             ``list_instances`` or the ``server_available`` event.
         """
         self._request("POST", f"/services/{service_id}/restart")
@@ -1091,20 +950,11 @@ class RenderConnector(BaseConnection):
     @retry_render_operation
     def suspend_service(self, service_id: str) -> bool:
         """
-        Suspend a service — stop it running, without deleting it.
+        Stop a service running, without deleting it. Returns True.
 
-        Reversible via ``resume_service``, and the reason this connector exposes
-        no delete: suspending keeps the service, its id, its env vars, its
-        domains and its history, so a wrong suspend costs downtime rather than
-        the object. A suspended web service stops answering — for anything that
-        receives inbound data, that is data not arriving, not merely a tool
-        being offline.
-
-        Args:
-            service_id: The Render service ID.
-
-        Returns:
-            True once Render has accepted the suspension.
+        Reverse it with ``resume_service``. The service keeps its ID, env vars,
+        domains and history, which is why this connector offers no delete. While
+        suspended it does not answer, so a webhook receiver loses inbound data.
         """
         self._request("POST", f"/services/{service_id}/suspend")
         logger.info(f"Suspended {service_id}")
@@ -1112,15 +962,7 @@ class RenderConnector(BaseConnection):
 
     @retry_render_operation
     def resume_service(self, service_id: str) -> bool:
-        """
-        Resume a suspended service.
-
-        Args:
-            service_id: The Render service ID.
-
-        Returns:
-            True once Render has accepted the resume.
-        """
+        """Resume a suspended service. Returns True."""
         self._request("POST", f"/services/{service_id}/resume")
         logger.info(f"Resumed {service_id}")
         return True
@@ -1128,21 +970,17 @@ class RenderConnector(BaseConnection):
     @retry_render_operation
     def scale_service(self, service_id: str, num_instances: int) -> bool:
         """
-        Set the number of running instances.
+        Set the number of running instances. Returns True.
 
-        ⚠ Billing is per instance: three instances of a $25/month plan is
-        $75/month. This is a spend decision, not a tuning knob.
+        ⚠ Billing is per instance: three instances of a $25/month plan cost
+        $75/month.
 
-        Horizontal scaling also assumes the service tolerates running more than
-        once — a webhook receiver that dedupes in process memory, or any job
-        holding a singleton lock, does not.
+        The service must tolerate running more than once. A webhook receiver that
+        dedupes in process memory, or a job holding a singleton lock, does not.
 
         Args:
             service_id: The Render service ID.
             num_instances: How many instances to run.
-
-        Returns:
-            True once Render has accepted the change.
 
         Raises:
             ValueError: If num_instances is below 1.
@@ -1165,14 +1003,13 @@ class RenderConnector(BaseConnection):
         """
         Patch a service's configuration.
 
-        This is where a **plan change** lives — ``serviceDetails`` carries
-        ``plan``, and moving between plans changes both the monthly cost and the
-        memory ceiling a process is killed at. It is also where the build and
-        start commands, health check path and IP allow list live.
+        This covers the plan, build and start commands, health check path and IP
+        allow list. ⚠ Changing ``plan`` changes the monthly cost and the memory
+        ceiling.
 
-        ⚠ Blueprint-managed services: anything ``render.yaml`` declares is
-        re-applied on the next sync, exactly as with env vars. The env-var guard
-        here cannot see these fields, so for a Blueprint service, edit the file.
+        ⚠ On a Blueprint-managed service, anything ``render.yaml`` declares is
+        re-applied on the next sync, and ``blueprint_path`` does not guard these
+        fields. Edit the file instead.
 
         Args:
             service_id: The Render service ID.
@@ -1183,7 +1020,7 @@ class RenderConnector(BaseConnection):
             The updated service object.
 
         Raises:
-            WriteError: If Render rejects the patch.
+            WriteError: If no fields are given or Render rejects the patch.
         """
         if not fields:
             raise WriteError("update_service called with nothing to change")
@@ -1200,16 +1037,7 @@ class RenderConnector(BaseConnection):
 
     @retry_render_operation
     def cancel_deploy(self, service_id: str, deploy_id: str) -> bool:
-        """
-        Cancel a deploy that is still building or updating.
-
-        Args:
-            service_id: The Render service ID.
-            deploy_id: The deploy to cancel.
-
-        Returns:
-            True once Render has accepted the cancellation.
-        """
+        """Cancel a deploy that is still building or updating. Returns True."""
         self._request(
             "POST", f"/services/{service_id}/deploys/{deploy_id}/cancel"
         )
@@ -1221,18 +1049,15 @@ class RenderConnector(BaseConnection):
         """
         Roll a service back to an earlier deploy.
 
-        Render creates a NEW deploy that restores the old image rather than
-        rewinding history, so the deploy list grows and the rollback is itself
-        rollback-able.
+        Render creates a NEW deploy that restores the old image, so a rollback can
+        itself be rolled back.
 
-        ⚠ Rolling back moves the code, not the configuration. Env vars, plan and
-        domains stay as they are now, so a rollback does not undo a bad env-var
-        write — and on a Blueprint-managed service the next push re-syncs
-        ``render.yaml`` and can carry the rolled-back change straight back in.
+        ⚠ Only the code moves. Env vars, plan and domains stay as they are now, so
+        this does not undo a bad env-var write. On a Blueprint-managed service, the
+        next push re-syncs ``render.yaml`` and can bring the change back.
 
-        Note the route is ``POST /services/{id}/rollback`` with the deploy in
-        the body; there is no ``/deploys/{id}/rollback`` (verified 2026-09-15 —
-        that path 404s).
+        The route takes the deploy ID in the body; ``/deploys/{id}/rollback`` does
+        not exist.
 
         Args:
             service_id: The Render service ID.
@@ -1287,17 +1112,12 @@ class RenderConnector(BaseConnection):
         """
         Create a new Render service.
 
-        ⚠ **This starts a recurring monthly charge.** Render bills per service
-        per plan, there is no billing endpoint to check the effect against, and
-        nothing on the platform reminds anyone that a service exists. Treat
-        creation as a spend decision with a named owner.
+        ⚠ **This starts a recurring monthly charge**, and nothing on the platform
+        reminds anyone that a service exists. Render has no billing endpoint.
 
-        Prefer a Blueprint where the project has one: a service declared in
-        ``render.yaml`` is reviewable in git and reproducible, whereas one
-        created through the API exists only on the platform. Creating an API
-        service for a project that already has a Blueprint produces a second,
-        un-declared service alongside the declared one — which is a bill nobody
-        is looking at.
+        If the project has a Blueprint, declare the service in ``render.yaml``
+        instead, where it is reviewable in git. Creating it here would add a second,
+        undeclared service next to the declared one, and a second bill.
 
         Args:
             name: Service name. Also the default ``onrender.com`` hostname.
@@ -1308,18 +1128,17 @@ class RenderConnector(BaseConnection):
             branch: Branch to deploy. Default "master".
             runtime: "python", "node", "docker", "ruby", "go", "rust", "elixir",
                 "image".
-            plan: Instance plan — the monthly cost. Default "starter".
-            region: Render region. Default "oregon", where everything else of
-                ours already runs; a service in another region pays cross-region
-                latency to reach the same database.
+            plan: Instance plan, which sets the monthly cost. Default "starter".
+            region: Render region. Default "oregon", where our other services
+                run; another region adds latency to a shared database.
             build_command: e.g. "pip install -r requirements.txt".
             start_command: e.g. "gunicorn app:app --bind 0.0.0.0:$PORT".
             root_dir: Subdirectory to build from, for a monorepo.
             env_vars: ``{key: value}`` set at creation.
             auto_deploy: Deploy on every push to the branch. Default True.
-            health_check_path: Path Render probes, e.g. "/health". Strongly
-                worth setting on a web service — without one, Render calls a
-                process "up" if it merely accepted the port.
+            health_check_path: Path Render probes, e.g. "/health". Set it on any
+                web service: without one, Render calls a process "up" if it
+                merely accepted the port.
             **extra: Further ``serviceDetails`` fields.
 
         Returns:
@@ -1380,16 +1199,11 @@ class RenderConnector(BaseConnection):
         """
         List managed Postgres databases in the workspace.
 
-        Part of the cost picture and easy to forget: a database bills like a
-        service and outlives the thing that needed it. Also worth watching
-        ``expiresAt`` — a free-tier database is deleted on that date, not
-        downgraded.
+        A database bills like a service. Watch ``expiresAt``: a free-tier database
+        is deleted on that date, not downgraded.
 
         Args:
             limit: Maximum databases to return.
-
-        Returns:
-            A list of database objects.
         """
         return list(self._paginate("/postgres", _ITEM_KEYS["postgres"], limit=limit))
 
@@ -1398,17 +1212,16 @@ class RenderConnector(BaseConnection):
         """
         List Blueprints (``render.yaml``-managed groups) in the workspace.
 
-        Worth reading before any env-var or plan write: a Blueprint whose
-        ``autoSync`` is true re-applies the file on every push to its branch,
-        which is what silently reverts an API write. ``status`` reports whether
-        the platform currently matches the file.
+        Check this before any env-var or plan write: a Blueprint whose ``autoSync``
+        is true re-applies the file on every push to its branch.
 
         Args:
             limit: Maximum Blueprints to return.
 
         Returns:
             A list of Blueprint objects with ``name``, ``repo``, ``branch``,
-            ``path``, ``autoSync``, ``status`` and ``lastSync``.
+            ``path``, ``autoSync``, ``status`` (whether the platform currently
+            matches the file) and ``lastSync``.
         """
         return list(
             self._paginate("/blueprints", _ITEM_KEYS["blueprints"], limit=limit)
@@ -1429,18 +1242,17 @@ def blueprint_literal_keys(blueprint_path: str) -> set:
     """
     Read a ``render.yaml`` and return the env var keys it owns.
 
-    "Owns" means declared with a literal ``value:`` — those are re-applied on
-    every Blueprint sync and must not be written through the API. Keys declared
-    ``sync: false`` are deliberately excluded: the Blueprint names them but
-    never supplies a value, Render preserves whatever is set, and writing them
+    "Owns" means declared with a literal ``value:``. Render re-applies those on
+    every Blueprint sync, so they must not be written through the API. Keys declared
+    ``sync: false`` are excluded: Render preserves their values, and writing them
     through the API is the supported way to rotate a secret.
 
     Args:
         blueprint_path: Path to the render.yaml file.
 
     Returns:
-        The set of Blueprint-owned key names across every service in the file.
-        An empty set if the file does not exist.
+        The set of owned key names across every service in the file. Empty, with
+        a logged warning, if the file does not exist.
 
     Raises:
         ConfigurationError: If PyYAML is not installed.
@@ -1466,8 +1278,8 @@ def blueprint_literal_keys(blueprint_path: str) -> set:
         for var in service.get("envVars") or []:
             if not isinstance(var, dict) or "key" not in var:
                 continue
-            # sync:false means "Blueprint declares the key, dashboard holds the
-            # value" — Render never overwrites those, so they are writable.
+            # sync:false means the dashboard holds the value, and Render never
+            # overwrites it, so the key is writable.
             if var.get("sync") is False:
                 continue
             if "value" in var:
@@ -1477,11 +1289,10 @@ def blueprint_literal_keys(blueprint_path: str) -> set:
 
 def _parse_retry_after(headers: Dict[str, str]) -> int:
     """
-    Extract a retry-after duration in seconds from a Render 429 response.
+    Return how many seconds a Render 429 response asks us to wait.
 
-    Render sends ``Ratelimit-Reset`` as a UTC epoch timestamp rather than a
-    delta, so it has to be differenced against now. Falls back to the standard
-    Retry-After header, then to 60s.
+    ``Ratelimit-Reset`` is a UTC epoch timestamp, not a delta. Falls back to the
+    standard Retry-After header, then to 60s.
     """
     reset = headers.get("Ratelimit-Reset") or headers.get("ratelimit-reset")
     if reset:

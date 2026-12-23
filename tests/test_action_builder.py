@@ -120,11 +120,7 @@ class TestConnect:
             c.connect()
 
     def test_connect_reraises_credential_error_unwrapped(self, connector):
-        """A missing credential is not a connection failure.
-
-        CredentialError and ConnectionError are siblings, so wrapping meant
-        `except CredentialError` could never fire for a missing credential.
-        """
+        """Wrapped in ConnectionError, `except CredentialError` would never catch it."""
         connector._credential_manager.get_action_builder_credentials = MagicMock(
             side_effect=CredentialError("bad json")
         )

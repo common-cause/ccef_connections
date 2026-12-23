@@ -1,8 +1,6 @@
 """Tests for the Protect the Vote (PTV) connector.
 
-All fixture data here is fabricated. PTV's real payloads are volunteer PII
-(names, emails, phone numbers), which never lands in this repo — see the PII
-policy in CLAUDE.md.
+All data here is made up. PTV's real payloads are volunteer PII and never belong in this repo.
 """
 
 from unittest.mock import MagicMock, patch
@@ -125,12 +123,7 @@ class TestConnect:
         connector._credential_manager.get_ptv_api_key.assert_called_once()
 
     def test_missing_credential_raises_credential_error(self, connector):
-        """CredentialError is re-raised as-is, matching the house pattern.
-
-        A missing credential is not a connection failure. It used to be wrapped
-        in ConnectionError, which told the caller to check the network when the
-        fix is to set PTV_API_KEY_PASSWORD.
-        """
+        """The fix for a missing credential is to set it, not to check the network."""
         connector._credential_manager.get_ptv_api_key.side_effect = CredentialError(
             "PTV_API_KEY_PASSWORD not set"
         )
@@ -141,12 +134,7 @@ class TestConnect:
         assert not connector.is_connected()
 
     def test_credential_error_is_not_wrapped_in_connection_error(self, connector):
-        """Regression guard: the two are sibling classes, not parent/child.
-
-        CredentialError and ConnectionError both descend from
-        CCEFConnectionError but neither subclasses the other, so wrapping meant
-        `except CredentialError` could never fire for a missing PTV key.
-        """
+        """The two classes are siblings: wrapped, `except CredentialError` would never catch it."""
         connector._credential_manager.get_ptv_api_key.side_effect = CredentialError(
             "PTV_API_KEY_PASSWORD not set"
         )
@@ -230,11 +218,7 @@ class TestFetchCsv:
 
     @patch("ccef_connections.connectors.ptv.requests.get")
     def test_not_found_marker_returns_empty_string(self, mock_get, connected_connector):
-        """A state with no data gets a JSON error body, not CSV.
-
-        Returning "" keeps the contract that callers always get parseable CSV,
-        so one dataless state doesn't abort a 50-state pull.
-        """
+        """A state with no data gets a JSON error body; return "" so the other states still load."""
         mock_get.return_value = _make_response(200, text=NOT_FOUND_BODY)
 
         assert connected_connector._fetch_csv(_ENDPOINT_USERS, "WY") == ""
@@ -456,10 +440,7 @@ class TestGetAllStates:
 
     @patch("ccef_connections.connectors.ptv.requests.get")
     def test_an_error_on_one_state_propagates(self, mock_get, connected_connector):
-        """No partial-success swallowing — a hard failure surfaces.
-
-        A silently-short pull would look like a state with low turnout.
-        """
+        """A short pull would look like a state with low turnout, so an error must surface."""
         mock_get.side_effect = [
             _make_response(200, text=USERS_CSV),
             _make_response(500, text="server error"),
@@ -469,11 +450,7 @@ class TestGetAllStates:
             connected_connector.get_all_users(["PA", "GA"])
 
     def test_multi_state_wrappers_are_not_decorated(self):
-        """Retry belongs on the single-state call, not the loop.
-
-        Decorating the wrapper too would re-fetch every state already pulled
-        when one late state rate-limits, and nest 5x5 attempts.
-        """
+        """Retrying the loop would fetch every state again and nest 5x5 attempts."""
         for name in (
             "get_all_shift_volunteers",
             "get_all_users",
@@ -486,12 +463,7 @@ class TestGetAllStates:
 
 
 class TestRetry:
-    """retry_ptv_operation retries 429 and nothing else.
-
-    It previously also retried the library's ConnectionError, which wraps both
-    a genuine transport failure AND any 4xx/5xx response — so a PTV 404 cost
-    five attempts and ~30s of backoff before surfacing.
-    """
+    """retry_ptv_operation retries 429 and nothing else."""
 
     @patch("ccef_connections.connectors.ptv.requests.get")
     @patch("tenacity.nap.time.sleep")
@@ -549,12 +521,7 @@ class TestRetry:
     def test_does_not_retry_transport_failure(
         self, mock_sleep, mock_get, connected_connector
     ):
-        """A transport failure is wrapped in ConnectionError, same as a 4xx.
-
-        The connector cannot distinguish the two after wrapping, and the
-        library-wide rule is 429-only, so this surfaces immediately. Matches
-        the ten other narrowed decorators.
-        """
+        """It arrives as ConnectionError, like a 4xx, so the two cannot be told apart."""
         mock_get.side_effect = requests.ConnectionError("dns went away")
 
         with pytest.raises(ConnectionError, match="PTV API request failed"):
@@ -594,12 +561,7 @@ class TestRetry:
     def test_missing_credential_is_not_retried(
         self, mock_sleep, mock_get, connector
     ):
-        """A missing credential must fail fast, not five times.
-
-        It reaches the caller through a decorated method, so this covers both
-        halves of the fix: connect() now re-raises CredentialError instead of
-        wrapping it, and the predicate wouldn't retry it either way.
-        """
+        """A missing credential must fail at once, also through a decorated method."""
         connector._credential_manager.get_ptv_api_key.side_effect = CredentialError(
             "PTV_API_KEY_PASSWORD not set"
         )

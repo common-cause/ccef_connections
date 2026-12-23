@@ -1,61 +1,47 @@
 """
 Civis Platform connector for CCEF connections library.
 
-Thin REST client for the Civis Platform API (https://api.civisanalytics.com),
-covering the object model CCEF actually operates: jobs, container scripts,
-workflows, runs, logs, credentials metadata, and the platform's own
-self-describing spec. Verified live against the TMC tenant on 2026-08-20.
+Thin REST client for the Civis Platform API (https://api.civisanalytics.com):
+jobs, container scripts, workflows, runs, logs, credential metadata, and the
+platform's own API spec.
 
-This connector is transport only. Policy — which jobs belong to which project,
-what a schedule *means*, whether a manifest matches reality — lives in the
-`civis-ops` project, which consumes this connector. Keep policy out of here.
+This connector is transport only. Policy (which jobs belong to which project,
+whether a manifest matches reality) lives in the `civis-ops` project, which
+consumes it. Keep policy out of here.
 
-Auth is an API key via the {NAME}_PASSWORD env var convention (default
-CIVIS_API_KEY_PASSWORD), sent as HTTP Basic with the key as the username and
-an empty password. A bearer header works identically; basic is what the
-official client uses, so it is what we use.
+Credentials: an API key in CIVIS_API_KEY_PASSWORD, sent as HTTP Basic with the
+key as the username and an empty password.
 
-Things worth knowing before you call this (all verified 2026-08-20):
+Things to know before you call this:
 
-- ⚠ **Civis API keys expire — 30 days is the longest TMC will grant.** There is
-  no service-account path. Call :meth:`api_key_status` to get the live
-  ``expiresAt`` straight from the platform (``GET /users/{id}/api_keys``, which
-  reports every key's expiry, use count and revocation state) rather than
-  tracking the date by hand. Everything built on this connector should surface
-  days-remaining somewhere a human will see it.
-- **Rate limit is 1000 requests/hour**, reported on every response as
-  ``x-ratelimit-limit`` / ``x-ratelimit-remaining``. :meth:`rate_limit` returns
-  the last observed pair. That budget is small enough to matter: a naive
-  "GET every script, then GET each one's detail" sweep over CC's 666 scripts
-  would blow it. Prefer ``GET /jobs`` with filters (below).
-- **``GET /jobs?scheduled=true`` is the money query.** It returns every
-  scheduled job — script or workflow-triggered — in ONE call, each with its
-  schedule, state and last-run outcome inline. The ``/scripts`` list endpoint
-  does *not* include ``schedule``, so building an inventory from it costs one
-  request per script. Use :meth:`list_scheduled_jobs`.
-- **This is a shared platform.** CC is one member org of The Movement
-  Cooperative; the tenant holds 84 users and the org admins are TMC staff, not
-  ours. Listing endpoints return other members' objects. Filter by author
-  before doing anything write-shaped — :meth:`is_mine` is here for that.
-- **Container script bodies are not ours to write.** Every CCEF job is
-  GitHub-backed: Civis clones the project repo into ``app/`` and the job body
-  is just ``bash app/civis/<script>.sh``. The versioned ``.sh`` is the real
-  job. Change behaviour by pushing to the repo, not by PATCHing
+- ⚠ **API keys expire after at most 30 days**, and there is no service-account
+  path. :meth:`api_key_status` reads the live expiry from the platform. Anything
+  built on this connector should show days remaining where a human will see it.
+- **The rate limit is 1000 requests/hour.** :meth:`rate_limit` returns the last
+  observed budget. Fetching every script's detail one by one can exhaust it;
+  prefer ``GET /jobs`` with filters.
+- **Use :meth:`list_scheduled_jobs` for "what runs".** ``/jobs`` carries each
+  job's schedule, state and last run inline, 50 to a page. The ``/scripts``
+  listing has no ``schedule``. Jobs run by a workflow are usually not scheduled
+  themselves, so also call :meth:`list_workflows`.
+- **This is a shared platform.** The tenant belongs to The Movement Cooperative
+  (TMC), whose staff are the org admins, and listings return other member orgs'
+  objects. Check :meth:`is_mine` before writing.
+- **Change job behaviour in the repo, not here.** CCEF jobs are GitHub-backed:
+  Civis clones the project repo into ``app/`` and runs
+  ``bash app/civis/<script>.sh``. Push to the repo; do not PATCH
   ``dockerCommand``.
-- **Run log levels lie.** Civis tags anything a container wrote to stderr as
-  ``level: "error"``, and Python's ``logging`` writes INFO to stderr — so a
-  perfectly healthy run's INFO lines all come back as ``error``. Judge a run
-  by its ``state``, never by log levels. :meth:`run_logs` documents this too.
-- **Schedules fire in the timezone of the account that owns them**, exposed as
-  ``timeZone`` on the container object (CC's jobs: ``America/New_York``). It is
-  not a platform default and not UTC.
-- ``GET /files`` and ``GET /api_keys`` are 404 — files are per-id only, and key
-  metadata lives under ``/users/{id}/api_keys``.
-- Stray-package trap on dev machines: an empty ``civis/resources/`` directory
-  in a Python install root makes ``import civis`` succeed as an empty namespace
-  package. This connector does not use the official ``civis`` client at all, so
-  it is immune — but if you are debugging someone else's script, that is why
-  their ``civis.APIClient`` raised ``AttributeError``.
+- **Run log levels lie.** Everything a container writes to stderr is tagged
+  ``level: "error"``, including Python ``logging``'s INFO lines. Judge a run by
+  its ``state``.
+- **Schedules fire in the timezone of the account that owns them**, shown as
+  ``timeZone`` on the container object (CC's jobs: ``America/New_York``).
+- ``GET /files`` and ``GET /api_keys`` are 404. Files are per-id only, and key
+  metadata is under ``/users/{id}/api_keys``.
+- This does not use the official ``civis`` client. If another script's
+  ``civis.APIClient`` raises ``AttributeError``, look for an empty
+  ``civis/resources/`` directory in the Python install root, which makes
+  ``import civis`` succeed as an empty namespace package.
 """
 
 import logging
@@ -89,21 +75,20 @@ class CivisConnector(BaseConnection):
     """
     Civis Platform REST API connector.
 
-    Read calls retry on 429 with backoff; write calls run single-shot, because
-    a retried POST to ``/runs`` starts a second job run.
+    Read methods retry on 429 with backoff. Write methods and :meth:`request` run
+    once, because a retried POST to ``/runs`` could start a second job run.
 
         >>> with CivisConnector() as civis:
         ...     print(civis.api_key_status()["days_remaining"])
         ...     for job in civis.list_scheduled_jobs():
         ...         print(job["name"], describe_schedule(job["schedule"]))
 
-    The full API is 674 paths across 41 resources — far more than is worth
-    hand-wrapping. Typed methods below cover the objects CCEF operates; for
-    anything else use :meth:`request` (any method, any path) or :meth:`spec`
-    to discover what exists.
+    A 404 on a read is not raised: ``get_*`` methods return None and lists come
+    back empty. A 404 on a write raises ``ConnectionError``.
 
-    Credentials: an API key in CIVIS_API_KEY_PASSWORD (or pass a custom
-    ``credential_name``).
+    The typed methods cover the objects CCEF operates. For the hundreds of other
+    paths, use :meth:`request`, and :meth:`spec` or :meth:`find_endpoints` to
+    discover them.
     """
 
     def __init__(
@@ -116,9 +101,8 @@ class CivisConnector(BaseConnection):
         Initialize the Civis connector.
 
         Args:
-            credential_name: Credential name to read the key from. The env var
-                read is {credential_name}_PASSWORD. Default: CIVIS_API_KEY
-                (reads CIVIS_API_KEY_PASSWORD).
+            credential_name: Credential to read the key from. The env var is
+                {credential_name}_PASSWORD. Default: CIVIS_API_KEY.
             base_url: API base URL. Override only for a non-default tenant.
             timeout: Per-request timeout in seconds.
         """
@@ -135,7 +119,7 @@ class CivisConnector(BaseConnection):
 
     def connect(self) -> None:
         """
-        Build an authenticated session.
+        Build an authenticated session. Makes no request.
 
         Raises:
             CredentialError: If the API key is missing
@@ -166,9 +150,8 @@ class CivisConnector(BaseConnection):
         """
         Close the session and drop the cached identity.
 
-        The API spec cache is deliberately kept: it describes the tenant, not
-        the session, and re-fetching 674 paths would spend requests from a
-        1000/hour budget for no new information.
+        The API spec cache is kept: it describes the tenant, not the session, and
+        is expensive to fetch again.
         """
         if self._session is not None:
             self._session.close()
@@ -205,10 +188,9 @@ class CivisConnector(BaseConnection):
         """
         Issue one request and return the raw response, recording rate-limit state.
 
-        A 404 on a **GET** is returned rather than raised, so ``get_*`` methods
-        can answer "no such object" with None. On any other verb a 404 still
-        raises: there, it means the write went nowhere, and swallowing it would
-        report success for something that never happened.
+        A 404 on a **GET** is returned, so ``get_*`` methods can answer "no such
+        object" with None. On any other verb it raises, because the write did not
+        happen.
 
         Raises:
             AuthenticationError: For 401 (commonly an EXPIRED KEY) and 403
@@ -280,9 +262,8 @@ class CivisConnector(BaseConnection):
         json_body: Optional[Any] = None,
     ) -> Optional[Any]:
         """
-        Issue one request and return parsed JSON (None for an empty body).
-
-        See :meth:`_raw` for the error mapping.
+        Issue one request and return parsed JSON (None for an empty body or a GET
+        404, text if the body is not JSON). See :meth:`_raw` for the errors raised.
         """
         resp = self._raw(method, path, params=params, json_body=json_body)
         if resp.status_code in (204, 404) or not resp.content:
@@ -301,21 +282,16 @@ class CivisConnector(BaseConnection):
         """
         Yield items from a page-numbered list endpoint.
 
-        Civis paginates with ``limit`` + ``page_num`` and reports
-        ``x-pagination-total-pages`` on the response, which is what this walks.
-        Falls back to "stop on a short page" when the header is absent.
-
-        ``limit`` in ``params`` is treated as the **total number of items the
-        caller wants**, not the page size — which is what ``limit=3`` obviously
-        means and, more usefully, stops a request for three runs from walking
-        thirty pages of history against a 1000/hour budget. Page size is derived
-        from it, capped at the API's 50. Omit ``limit`` for everything.
+        Walks ``page_num`` up to the ``x-pagination-total-pages`` header, or stops
+        on a short page when that header is absent.
 
         Args:
             path: List endpoint path, e.g. ``/jobs``.
-            params: Query params; ``limit`` caps total items returned.
+            params: Query params. ``limit`` here is the **total number of items
+                wanted**, not the page size, which is derived from it and capped
+                at the API's 50. Omit ``limit`` for everything.
             max_pages: Hard stop, so a pagination bug cannot burn the hourly
-                request budget.
+                request budget. Reaching it logs a warning and truncates.
         """
         merged = dict(params or {})
         raw_limit = merged.pop("limit", None)
@@ -328,9 +304,8 @@ class CivisConnector(BaseConnection):
             resp = self._raw("GET", path, params={**merged, "limit": page_size,
                                                   "page_num": page})
             if resp.status_code == 404:
-                # _raw hands GET-404s back rather than raising; here that means
-                # the collection does not exist, which is an empty result, not an
-                # error dict to iterate over.
+                # The collection does not exist: an empty result, not an error
+                # dict to iterate over.
                 return
             batch = resp.json() if resp.content else []
             if not isinstance(batch, list):
@@ -363,11 +338,9 @@ class CivisConnector(BaseConnection):
         json_body: Optional[Any] = None,
     ) -> Optional[Any]:
         """
-        Call any Civis endpoint directly — the escape hatch for the ~600 paths
-        with no typed method here.
+        Call any Civis endpoint directly, for paths with no typed method here.
 
-        No retry and no guardrails: you get exactly the request you asked for.
-        Use :meth:`spec` or :meth:`find_endpoints` to discover paths.
+        No retry and no guardrails.
 
         Args:
             method: HTTP verb.
@@ -376,7 +349,7 @@ class CivisConnector(BaseConnection):
             json_body: Request body, serialized as JSON.
 
         Returns:
-            Parsed JSON, or None for an empty body.
+            Parsed JSON, or None for an empty body or a GET 404.
 
         Examples:
             >>> civis.request("GET", "/announcements", params={"limit": 1})
@@ -385,11 +358,8 @@ class CivisConnector(BaseConnection):
 
     def rate_limit(self) -> Dict[str, Optional[int]]:
         """
-        Return the rate-limit budget observed on the most recent response.
-
-        Returns:
-            ``{"limit": 1000, "remaining": 973}`` — both None before the first
-            request.
+        Return the last observed rate-limit budget, e.g. ``{"limit": 1000,
+        "remaining": 973}``. Both are None before the first request.
         """
         return dict(self._rate_limit)
 
@@ -398,13 +368,9 @@ class CivisConnector(BaseConnection):
     @retry_civis_operation
     def whoami(self, refresh: bool = False) -> Dict[str, Any]:
         """
-        Get the authenticated user, including roles and group memberships.
+        Return the authenticated user: id, name, username, email, roles, groups, ...
 
         Cached per connection; pass ``refresh=True`` to re-fetch.
-
-        Returns:
-            The ``/users/me`` payload (id, name, username, email, roles,
-            groups, ...).
         """
         if self._me_cache is None or refresh:
             self._me_cache = self._request("GET", "/users/me") or {}
@@ -413,28 +379,26 @@ class CivisConnector(BaseConnection):
     @retry_civis_operation
     def api_key_status(self, include_inactive: bool = False) -> Dict[str, Any]:
         """
-        Report the live expiry of the key this connector is authenticating with.
+        Report when this connector's API key expires.
 
-        ⚠ This is the single most important call in the connector for anything
-        scheduled. Civis caps API keys at 30 days with no service-account
-        alternative, so every consumer eventually dies of expiry; the platform
-        will tell you when, if you ask.
+        ⚠ Anything scheduled should check this. Civis caps keys at 30 days, so
+        every key eventually expires.
 
-        The API does not identify *which* key made the request, so this returns
-        the user's active, unexpired key when there is exactly one (the normal
-        case) and otherwise the one expiring soonest — with ``ambiguous`` set so
-        a caller can tell the difference. ``key_count`` is the number of active
-        keys considered.
+        The API does not say *which* key made the request, so this describes the
+        user's active key that expires soonest. If there are several, ``ambiguous``
+        is True and it may not be the key in use. If none is active, it describes
+        an inactive or expired one.
 
         Args:
-            include_inactive: Also return expired/revoked keys under ``all``.
+            include_inactive: Also return every key, expired and revoked ones
+                included, under ``all``.
 
         Returns:
             Dict with ``name``, ``id``, ``expires_at``, ``created_at``,
-            ``days_remaining`` (float, negative once expired), ``expired``,
-            ``active``, ``use_count``, ``scopes``, ``constraint_count``,
-            ``ambiguous``, ``key_count``, and ``all`` when requested.
-            ``days_remaining`` is None if Civis reported no expiry.
+            ``last_used_at``, ``days_remaining`` (float, negative once expired,
+            None if Civis reported no expiry), ``expired``, ``active``,
+            ``use_count``, ``scopes``, ``constraint_count``, ``ambiguous``,
+            ``key_count`` (active keys only), and ``all`` when requested.
         """
         from datetime import datetime, timezone
 
@@ -484,26 +448,17 @@ class CivisConnector(BaseConnection):
 
     def is_mine(self, obj: Dict[str, Any]) -> bool:
         """
-        True if the authenticated user owns this object.
+        Return True if the authenticated user owns this object.
 
-        Cheap ownership check for write paths on a shared tenant: listing
-        endpoints return other TMC member orgs' jobs, and the key carries full
-        ``manage`` permission, so "can I write this" and "should I" differ.
+        Check this before writing: listings on the shared tenant return other TMC
+        member orgs' objects, and the key may have permission to change them.
 
-        Civis is not consistent about where it puts the owner. Jobs, scripts and
-        workflows carry an ``author`` block; **credentials carry ``user`` and
-        ``owner`` and no ``author`` at all**. This checked only ``author`` until
-        2026-09-02, so it silently returned False for every credential including
-        our own — an ownership guard that refuses everything looks exactly like
-        one that is working, right up until it blocks a rotation. All three
-        shapes are accepted now.
+        Civis puts the owner in different fields. Jobs and scripts carry an
+        ``author`` block; workflows and credentials carry ``user``, and credentials
+        also a bare ``owner`` username. All three are accepted.
 
         Args:
-            obj: Any Civis object carrying an ``author`` or ``user`` block, or an
-                ``owner`` username (job, script, workflow, credential, ...).
-
-        Returns:
-            True if the object's owner is the authenticated user.
+            obj: Any Civis object (job, script, workflow, credential, ...).
         """
         me = self.whoami()
         my_id, my_username = me.get("id"), me.get("username")
@@ -511,18 +466,18 @@ class CivisConnector(BaseConnection):
             owner_id = (obj.get(key) or {}).get("id")
             if owner_id is not None and owner_id == my_id:
                 return True
-        # `owner` is a bare username string, and is the only owner field on some
-        # credential payloads. Checked last: an id match is the stronger signal.
+        # `owner` is a bare username, the only owner field on some credential
+        # payloads. Checked last because an id match is the stronger signal.
         owner = obj.get("owner")
         return bool(owner) and isinstance(owner, str) and owner == my_username
 
     @retry_civis_operation
     def spec(self, refresh: bool = False) -> Dict[str, Any]:
         """
-        Fetch the platform's own Swagger 2.0 spec (``GET /endpoints``).
+        Return the platform's own Swagger 2.0 spec (``GET /endpoints``).
 
-        The authoritative catalogue of what the API can do — 674 paths at time
-        of writing. It is ~3 MB, so it is cached per connection.
+        This is the authoritative catalogue of what the API can do. It is ~3 MB, so
+        it is cached for the life of the connector, even across ``disconnect()``.
 
         Args:
             refresh: Re-fetch even if cached.
@@ -539,16 +494,13 @@ class CivisConnector(BaseConnection):
 
     def find_endpoints(self, needle: str) -> List[Tuple[str, str, str]]:
         """
-        Search the spec for endpoints whose path or summary matches ``needle``.
+        Search the spec for endpoints whose path or summary contains ``needle``.
 
         Args:
             needle: Case-insensitive substring, e.g. ``"workflow"``.
 
         Returns:
-            Sorted list of ``(METHOD, path, summary)`` tuples.
-
-        Examples:
-            >>> civis.find_endpoints("execution")[:2]
+            List of ``(METHOD, path, summary)`` tuples, sorted by path.
         """
         needle = needle.lower()
         found: List[Tuple[str, str, str]] = []
@@ -579,12 +531,11 @@ class CivisConnector(BaseConnection):
         order_dir: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        List jobs, following pagination.
+        List jobs of every type, following pagination.
 
-        ``/jobs`` is the one listing that carries ``schedule``, ``state`` and
-        ``lastRun`` inline for every job type — scripts, imports, workflows —
-        which makes it the cheap way to see what runs and how it went. The
-        ``/scripts`` listing omits ``schedule`` entirely.
+        ``/jobs`` carries ``schedule``, ``state`` and ``lastRun`` inline, so it is
+        the cheap way to see what runs and how it went. The ``/scripts`` listing
+        omits ``schedule``.
 
         Args:
             scheduled: True for only scheduled jobs, False for only unscheduled.
@@ -597,10 +548,8 @@ class CivisConnector(BaseConnection):
             permission: Minimum permission level, e.g. ``"manage"``.
             hidden: Include hidden jobs.
             limit: Max jobs to return; omit to page through all of them.
-            order: Sort field. order_dir: ``"asc"``/``"desc"``.
-
-        Returns:
-            List of job dicts.
+            order: Sort field.
+            order_dir: ``"asc"`` or ``"desc"``.
 
         Examples:
             >>> failing = civis.list_jobs(scheduled=True, state="failed")
@@ -614,17 +563,15 @@ class CivisConnector(BaseConnection):
 
     def list_scheduled_jobs(self, mine_only: bool = False) -> List[Dict[str, Any]]:
         """
-        List every scheduled job, newest schedule detail inline.
+        List every scheduled job, with ``schedule``, ``state`` and ``lastRun`` inline.
 
-        The cheapest complete answer to "what runs on Civis, and did it work
-        last time" — one request for the whole inventory.
+        Costs one request per 50 jobs. Jobs that a workflow runs are usually not
+        scheduled themselves, so they are missing here; add
+        ``list_workflows(scheduled=True)`` for a complete picture.
 
         Args:
             mine_only: Restrict to jobs the authenticated user authored. On the
                 shared TMC tenant this is usually what you want.
-
-        Returns:
-            List of job dicts, each with ``schedule``, ``state`` and ``lastRun``.
         """
         jobs = self.list_jobs(scheduled=True)
         if mine_only:
@@ -634,31 +581,31 @@ class CivisConnector(BaseConnection):
     @retry_civis_operation
     def get_job(self, job_id: int) -> Optional[Dict[str, Any]]:
         """
-        Get basic info for any job by id (type-agnostic).
+        Get basic info for a job of any type, or None if not found.
 
-        For a container script's full configuration — repo, ref, docker image,
-        resources, credential bindings — use :meth:`get_container`.
+        For a container script's full configuration (repo, ref, docker image,
+        resources, credential bindings) use :meth:`get_container`.
         """
         return self._request("GET", f"/jobs/{job_id}")
 
     @retry_civis_operation
     def job_children(self, job_id: int) -> List[Dict[str, Any]]:
-        """Show the tree of jobs this job triggers on success."""
+        """Return the tree of jobs this job triggers on success."""
         return self._request("GET", f"/jobs/{job_id}/children") or []
 
     @retry_civis_operation
     def job_parents(self, job_id: int) -> List[Dict[str, Any]]:
-        """Show the chain of jobs that trigger this one."""
+        """Return the chain of jobs that trigger this one."""
         return self._request("GET", f"/jobs/{job_id}/parents") or []
 
     @retry_civis_operation
     def job_workflows(self, job_id: int, archived: Optional[Any] = None
                       ) -> List[Dict[str, Any]]:
         """
-        List the workflows this job is a step in.
+        List the workflows this job is a step in; empty for a standalone job.
 
-        Empty for a standalone scheduled job. A job that belongs to a workflow
-        is typically NOT itself scheduled — the workflow carries the schedule.
+        A job that belongs to a workflow is usually NOT scheduled itself; the
+        workflow carries the schedule.
         """
         return self._request(
             "GET", f"/jobs/{job_id}/workflows", params=_clean(archived=archived)
@@ -666,12 +613,9 @@ class CivisConnector(BaseConnection):
 
     def run_job(self, job_id: int) -> Dict[str, Any]:
         """
-        Start a run of any job, by id and regardless of type.
+        Start a run of any type of job.
 
-        Single-shot, never retried: a replayed POST starts a second run.
-
-        Args:
-            job_id: The job id.
+        Never retried: a replayed POST starts a second run.
 
         Returns:
             The new run dict (includes ``id`` and ``state``).
@@ -688,17 +632,16 @@ class CivisConnector(BaseConnection):
         order: Optional[str] = None, order_dir: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        List runs for any job, newest first — id, state, timings, error.
+        List runs for any type of job, newest first: id, state, timings, error.
 
-        Works for every job type, and returns a *minimal* run object. If you
-        want the resource peaks (``maxMemoryUsage`` / ``maxCpuUsage``), use
-        :meth:`container_runs` — the type-agnostic ``/jobs`` endpoint omits
-        them, verified 2026-08-20.
+        This endpoint omits the resource peaks (``maxMemoryUsage`` /
+        ``maxCpuUsage``). For those, use :meth:`container_runs`.
 
         Args:
             job_id: The job id.
             limit: Max runs to return; omit to page through all history.
-            order / order_dir: Sort field and direction.
+            order: Sort field.
+            order_dir: ``"asc"`` or ``"desc"``.
         """
         params = _clean(limit=limit, order=order, order_dir=order_dir)
         return list(self._paginate(f"/jobs/{job_id}/runs", params=params))
@@ -711,18 +654,17 @@ class CivisConnector(BaseConnection):
         """
         List a container script's runs, including per-run resource peaks.
 
-        Same runs as :meth:`list_runs`, but the container-specific endpoint adds
-        ``maxMemoryUsage`` (MB), ``maxCpuUsage`` (millicores) and
-        ``isCancelRequested``. Those two peaks are the whole basis for sizing a
-        job: Civis' defaults (1 GB memory, 256m CPU) are too low for anything
-        dbt-shaped, a run that is OOM-killed partway through is worse than one
-        that fails fast, and this is the only place the platform tells you how
-        close to the ceiling you are running.
+        Same runs as :meth:`list_runs`, plus ``maxMemoryUsage`` (MB),
+        ``maxCpuUsage`` (millicores) and ``isCancelRequested``. Size a job from
+        those peaks: Civis' defaults (1 GB memory, 256m CPU) are too low for dbt,
+        and this is the only place the platform shows how close a job runs to its
+        limits.
 
         Args:
             script_id: The container script id.
             limit: Max runs to return; omit to page through all history.
-            order / order_dir: Sort field and direction.
+            order: Sort field.
+            order_dir: ``"asc"`` or ``"desc"``.
 
         Examples:
             >>> peaks = [(r["maxMemoryUsage"], r["maxCpuUsage"])
@@ -735,7 +677,7 @@ class CivisConnector(BaseConnection):
 
     @retry_civis_operation
     def get_run(self, job_id: int, run_id: int) -> Optional[Dict[str, Any]]:
-        """Check the status of one run."""
+        """Return one run, including its ``state``, or None if not found."""
         return self._request("GET", f"/jobs/{job_id}/runs/{run_id}")
 
     def cancel_run(self, job_id: int, run_id: int) -> None:
@@ -754,16 +696,15 @@ class CivisConnector(BaseConnection):
         """
         Get a run's log lines, newest first.
 
-        ⚠ **``level`` is not a severity.** Civis labels everything the container
-        wrote to stderr as ``"error"``, and Python's ``logging`` defaults to
-        stderr — so a clean run's INFO lines all arrive as ``level: "error"``.
-        Judge success by the run's ``state``; treat ``level`` as a stream tag
-        (stdout vs stderr), not a verdict.
+        ⚠ **``level`` is not a severity.** Civis labels everything written to
+        stderr ``"error"``, and Python's ``logging`` writes there by default, so a
+        clean run's INFO lines arrive as errors. Judge success by the run's
+        ``state``.
 
         Args:
             job_id: The job id.
             run_id: The run id.
-            last_id: Return only lines after this log id — the tailing cursor.
+            last_id: Return only lines after this log id; use it to tail a run.
             limit: Max lines.
 
         Returns:
@@ -777,16 +718,16 @@ class CivisConnector(BaseConnection):
     @retry_civis_operation
     def run_outputs(self, job_id: int, run_id: int, limit: Optional[int] = None
                     ) -> List[Dict[str, Any]]:
-        """List a run's registered outputs (files, tables, reports it produced)."""
+        """List the outputs a run registered (files, tables, reports)."""
         return list(self._paginate(f"/jobs/{job_id}/runs/{run_id}/outputs",
                                    params=_clean(limit=limit)))
 
     def set_job_archived(self, job_id: int, archived: bool = True) -> Dict[str, Any]:
         """
-        Archive or unarchive a job — the reversible way to retire one.
+        Archive a job, or unarchive it with ``archived=False``.
 
-        Prefer this over :meth:`delete_container`: archiving stops the schedule
-        and hides the job while keeping its run history.
+        This is the reversible way to retire a job: it stops the schedule and hides
+        the job but keeps its run history. Prefer it over :meth:`delete_container`.
         """
         result = self._request("PUT", f"/jobs/{job_id}/archive",
                                json_body={"status": archived}) or {}
@@ -811,10 +752,9 @@ class CivisConnector(BaseConnection):
         """
         List scripts of every type (SQL, Python, R, containers, dbt, custom).
 
-        ⚠ This payload has NO ``schedule`` field — use :meth:`list_jobs` if you
-        care when things run. Note also the scale on a long-lived account: CC's
-        own user has 666 scripts, mostly historical one-off SQL, so always pass
-        ``type`` and/or ``author``.
+        ⚠ This payload has NO ``schedule`` field; use :meth:`list_jobs` for that.
+        Long-lived accounts hold hundreds of old scripts, so always pass ``type``
+        and/or ``author``.
 
         Args:
             type: ``"containers"``, ``"sql"``, ``"python3"``, ``"r"``,
@@ -824,10 +764,9 @@ class CivisConnector(BaseConnection):
             status: State filter.
             archived: ``False``, ``True`` or ``"all"``.
             hidden: Include hidden scripts.
-            limit / order / order_dir: Paging and sort.
-
-        Returns:
-            List of script dicts.
+            limit: Max scripts to return; omit to page through all of them.
+            order: Sort field.
+            order_dir: ``"asc"`` or ``"desc"``.
         """
         params = _clean(
             type=type, category=category, author=author, status=status,
@@ -844,20 +783,13 @@ class CivisConnector(BaseConnection):
     @retry_civis_operation
     def get_container(self, script_id: int) -> Optional[Dict[str, Any]]:
         """
-        Get a container script's full configuration.
+        Get a container script's full configuration, or None if not found.
 
-        This is the object that holds everything an audit wants: ``repoHttpUri``
-        and ``repoRef`` (the GitHub backing), ``dockerImageName``/
-        ``dockerImageTag``, ``dockerCommand``, ``requiredResources``
-        (cpu/memory/diskSpace), ``schedule`` + ``timeZone``, ``notifications``,
-        ``arguments`` (credential-name → credential-id bindings), ``lastRun``,
-        ``archived`` and ``myPermissionLevel``.
-
-        Args:
-            script_id: The container script id.
-
-        Returns:
-            The container dict, or None if not found.
+        Includes ``repoHttpUri`` and ``repoRef`` (the GitHub backing),
+        ``dockerImageName``/``dockerImageTag``, ``dockerCommand``,
+        ``requiredResources`` (cpu/memory/diskSpace), ``schedule`` + ``timeZone``,
+        ``notifications``, ``arguments`` (credential-name → credential-id
+        bindings), ``lastRun``, ``archived`` and ``myPermissionLevel``.
         """
         return self._request("GET", f"/scripts/containers/{script_id}")
 
@@ -865,9 +797,8 @@ class CivisConnector(BaseConnection):
         """
         Create a container script.
 
-        Follow the house convention: back the job with a GitHub repo and point
-        ``docker_command`` at a committed shell script, rather than pasting a
-        body in. A minimal CCEF-shaped job looks like::
+        Back the job with a GitHub repo and point ``docker_command`` at a committed
+        shell script, rather than pasting in a body::
 
             civis.create_container(
                 name="My Sync",
@@ -880,18 +811,16 @@ class CivisConnector(BaseConnection):
                 time_zone="America/New_York",
             )
 
-        Pin a current 8.x image tag: new jobs default to 6.4.0, whose frozen
+        Always pin a current 8.x image tag. New jobs default to 6.4.0, whose frozen
         2023 pip index silently caps package versions.
 
         Args:
             name: Job name.
-            **fields: Any container attribute, in snake_case (converted to the
-                API's camelCase) or camelCase directly. Common ones:
-                ``required_resources``, ``docker_image_name``,
-                ``docker_image_tag``, ``docker_command``, ``repo_http_uri``,
-                ``repo_ref``, ``schedule``, ``time_zone``, ``notifications``,
-                ``params``, ``arguments``, ``git_credential_id``,
-                ``cancel_timeout``, ``hidden``.
+            **fields: Any container attribute, in snake_case or the API's
+                camelCase. Nested dicts are sent as given, so their keys must
+                already be what the API expects. Others besides those above:
+                ``schedule``, ``notifications``, ``params``, ``arguments``,
+                ``git_credential_id``, ``cancel_timeout``, ``hidden``.
 
         Returns:
             The created container dict (includes ``id``).
@@ -907,24 +836,25 @@ class CivisConnector(BaseConnection):
 
     def update_container(self, script_id: int, **fields: Any) -> Dict[str, Any]:
         """
-        PATCH a container script — change only the attributes you pass.
+        PATCH a container script, changing only the attributes you pass.
 
-        The routine reasons to reach for this:
+        Common uses:
 
-        * **Resources.** ``required_resources={"cpu": 1024, "memory": 4096,
-          "diskSpace": 2}``. Every Civis default is too low for a dbt job;
-          check :meth:`list_runs` for ``maxMemoryUsage`` before and after.
-        * **Schedule.** See :func:`build_schedule` for the dict shape.
-        * **Image tag.** ``docker_image_tag="8.5.0"``.
-        * **Repo ref.** ``repo_ref="main"`` — normally left alone, since the
-          edit→push→live flow depends on it tracking the default branch.
+        * ``required_resources={"cpu": 1024, "memory": 4096, "diskSpace": 2}``.
+          The Civis defaults are too low for a dbt job; compare
+          ``maxMemoryUsage`` from :meth:`container_runs` before and after.
+        * ``schedule=``: see :func:`build_schedule`, or :data:`UNSCHEDULED` to
+          turn it off.
+        * ``docker_image_tag="8.5.0"``.
+        * ``repo_ref="main"``: normally left alone, so that a push to the
+          default branch goes live.
 
-        What NOT to reach for it for: ``docker_command``. Job behaviour lives in
-        the repo's committed ``.sh``; change it there and push.
+        Do not change ``docker_command`` here. Change the repo's committed ``.sh``
+        and push.
 
         Args:
             script_id: The container script id.
-            **fields: Attributes to change, snake_case or camelCase.
+            **fields: Attributes to change, as in :meth:`create_container`.
 
         Returns:
             The updated container dict.
@@ -944,11 +874,10 @@ class CivisConnector(BaseConnection):
     def replace_container(self, script_id: int, name: str, **fields: Any
                           ) -> Dict[str, Any]:
         """
-        PUT a container script — replace ALL attributes.
+        PUT a container script, replacing ALL attributes.
 
-        Anything you omit is reset to its default, which is rarely what you
-        want. Prefer :meth:`update_container` unless you are deliberately
-        rewriting a job wholesale.
+        ⚠ Anything you omit is reset to its default. Prefer
+        :meth:`update_container`.
         """
         body = {"name": name, **_camelize(fields)}
         result = self._request("PUT", f"/scripts/containers/{script_id}",
@@ -966,13 +895,10 @@ class CivisConnector(BaseConnection):
         clone_notifications: bool = False,
     ) -> Dict[str, Any]:
         """
-        Clone a container script.
+        Clone a container script and return the new container dict.
 
-        The three flags default to False so a clone does not silently start
-        running on the original's schedule — pass them deliberately.
-
-        Returns:
-            The new container dict.
+        The three flags default to False so that a clone does not start running on
+        the original's schedule.
         """
         body = {
             "cloneSchedule": clone_schedule,
@@ -988,12 +914,11 @@ class CivisConnector(BaseConnection):
 
     def delete_container(self, script_id: int) -> None:
         """
-        Delete (archive, in Civis' deprecated spelling) a container script.
+        Delete a container script.
 
-        ⚠ Civis documents this endpoint as deprecated in favour of the archive
-        endpoints — :meth:`set_job_archived` is the reversible, supported way to
-        retire a job and keeps its run history. Reach for this only when you
-        actually mean "remove it".
+        ⚠ Civis has deprecated this endpoint in favour of archiving. Use
+        :meth:`set_job_archived`, which is reversible and keeps the run history,
+        unless you mean to remove the job.
         """
         self._request("DELETE", f"/scripts/containers/{script_id}")
         logger.warning(f"Deleted Civis container script {script_id}")
@@ -1001,10 +926,9 @@ class CivisConnector(BaseConnection):
     @retry_civis_operation
     def container_dependencies(self, script_id: int) -> List[Dict[str, Any]]:
         """
-        List objects that depend on this container.
+        List objects that depend on this container, such as workflows.
 
-        Worth checking before deleting or retiming anything: it surfaces the
-        workflows and downstream jobs that would break.
+        Check it before deleting or rescheduling the container.
         """
         return self._request(
             "GET", f"/scripts/containers/{script_id}/dependencies"
@@ -1012,7 +936,7 @@ class CivisConnector(BaseConnection):
 
     @retry_civis_operation
     def container_shares(self, script_id: int) -> Optional[Dict[str, Any]]:
-        """List the users and groups permissioned on a container script."""
+        """Return the users and groups with permissions on a container script."""
         return self._request("GET", f"/scripts/containers/{script_id}/shares")
 
     # -- Workflows ------------------------------------------------------
@@ -1032,10 +956,9 @@ class CivisConnector(BaseConnection):
         """
         List workflows, with ``schedule`` and ``state`` inline.
 
-        A workflow is an ordered chain of script jobs; the workflow carries the
-        schedule and its member jobs usually do not. So a complete picture of
-        "what runs" is :meth:`list_scheduled_jobs` **plus** this with
-        ``scheduled=True``.
+        A workflow is an ordered chain of jobs. It carries the schedule, and its
+        member jobs usually do not. The filters work as in :meth:`list_jobs`. The
+        owner is under ``user``, not ``author``.
         """
         params = _clean(scheduled=scheduled, state=state, author=author,
                         archived=archived, hidden=hidden, limit=limit,
@@ -1047,24 +970,20 @@ class CivisConnector(BaseConnection):
         """
         Get a workflow, including its ``definition`` (the YAML task graph).
 
-        The definition names each task and the job it runs, which is how you map
-        a workflow's steps back to container script ids.
+        The definition names each task and the job id it runs.
         """
         return self._request("GET", f"/workflows/{workflow_id}")
 
     def create_workflow(self, name: str, definition: str, **fields: Any
                         ) -> Dict[str, Any]:
         """
-        Create a workflow.
+        Create a workflow and return its dict.
 
         Args:
             name: Workflow name.
             definition: The workflow YAML.
             **fields: Other attributes (``schedule``, ``notifications``,
                 ``time_zone``, ``from_job_chain``, ``hidden``, ...).
-
-        Returns:
-            The created workflow dict.
         """
         body = {"name": name, "definition": definition, **_camelize(fields)}
         result = self._request("POST", "/workflows", json_body=body)
@@ -1074,7 +993,7 @@ class CivisConnector(BaseConnection):
         return result
 
     def update_workflow(self, workflow_id: int, **fields: Any) -> Dict[str, Any]:
-        """PATCH a workflow — change only the attributes you pass."""
+        """PATCH a workflow, changing only the attributes you pass."""
         if not fields:
             raise ConnectionError("update_workflow needs at least one field to change")
         result = self._request("PATCH", f"/workflows/{workflow_id}",
@@ -1086,7 +1005,7 @@ class CivisConnector(BaseConnection):
 
     def replace_workflow(self, workflow_id: int, name: str, definition: str,
                          **fields: Any) -> Dict[str, Any]:
-        """PUT a workflow — replace all attributes; omissions reset to default."""
+        """PUT a workflow, replacing ALL attributes; omissions reset to default."""
         body = {"name": name, "definition": definition, **_camelize(fields)}
         result = self._request("PUT", f"/workflows/{workflow_id}", json_body=body)
         if not result:
@@ -1096,7 +1015,7 @@ class CivisConnector(BaseConnection):
 
     def clone_workflow(self, workflow_id: int, clone_schedule: bool = False,
                        clone_notifications: bool = False) -> Dict[str, Any]:
-        """Clone a workflow. Schedule/notifications are opt-in, as for containers."""
+        """Clone a workflow, by default without its schedule and notifications."""
         body = {"cloneSchedule": clone_schedule,
                 "cloneNotifications": clone_notifications}
         result = self._request("POST", f"/workflows/{workflow_id}/clone",
@@ -1108,7 +1027,7 @@ class CivisConnector(BaseConnection):
 
     def set_workflow_archived(self, workflow_id: int, archived: bool = True
                               ) -> Dict[str, Any]:
-        """Archive or unarchive a workflow — reversible retirement."""
+        """Archive a workflow (reversible), or unarchive it with ``archived=False``."""
         result = self._request("PUT", f"/workflows/{workflow_id}/archive",
                                json_body={"status": archived}) or {}
         logger.info(f"Set Civis workflow {workflow_id} archived={archived}")
@@ -1117,7 +1036,7 @@ class CivisConnector(BaseConnection):
     def execute_workflow(self, workflow_id: int, target_task: Optional[str] = None
                          ) -> Dict[str, Any]:
         """
-        Start a workflow execution.
+        Start a workflow execution. Never retried.
 
         Args:
             workflow_id: The workflow id.
@@ -1149,7 +1068,7 @@ class CivisConnector(BaseConnection):
         """
         Get one workflow execution, including per-task state.
 
-        This is where a failed nightly chain tells you *which step* failed.
+        Use it to see *which step* of a chain failed.
         """
         return self._request(
             "GET", f"/workflows/{workflow_id}/executions/{execution_id}"
@@ -1210,13 +1129,12 @@ class CivisConnector(BaseConnection):
         limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
-        List credentials visible to this key — **metadata only**.
+        List credentials visible to this key, as **metadata only**.
 
-        Civis never returns a credential's secret over the API, so this is safe
-        to log and safe to diff against ``credential_catalog.yaml``: you get
-        ``id``, ``name``, ``type``, ``username``, owner and timestamps. The
-        ``id`` is what a container's ``arguments`` map binds to, which is how
-        you check that a job is wired to the credential you think it is.
+        Civis never returns a secret over the API. You get ``id``, ``name``,
+        ``type``, ``username``, owner and timestamps. The ``id`` is what a
+        container's ``arguments`` map binds to, so use it to check which credential
+        a job uses.
         """
         params = _clean(type=type, name=name, remote_host_id=remote_host_id,
                         default=default, limit=limit)
@@ -1236,23 +1154,18 @@ class CivisConnector(BaseConnection):
                           username: Optional[str] = None, **fields: Any
                           ) -> Dict[str, Any]:
         """
-        Create a credential.
+        Create a credential and return its metadata.
 
-        The value goes in ``password`` — that is the field a container reads as
-        ``{NAME}_PASSWORD``. Never log the argument you pass here, and never
-        commit it: this is the one method on the connector that takes a secret.
+        ⚠ This takes a secret. Never log or commit the ``password`` you pass.
 
         Args:
             type: Credential type, e.g. ``"Custom"`` (see
                 :meth:`credential_types`).
-            name: Credential name — becomes the ``{NAME}_PASSWORD`` env var, so
-                match ``credential_catalog.yaml``.
+            name: Credential name. A container reads the secret as
+                ``{NAME}_PASSWORD``, so match ``credential_catalog.yaml``.
             password: The secret value.
             username: Optional username/identifier half.
             **fields: Other attributes (``description``, ``remote_host_id``, ...).
-
-        Returns:
-            The created credential's metadata.
         """
         body = {"type": type, "name": name, "password": password,
                 **_camelize(_clean(username=username)), **_camelize(fields)}
@@ -1264,10 +1177,10 @@ class CivisConnector(BaseConnection):
 
     def update_credential(self, credential_id: int, **fields: Any) -> Dict[str, Any]:
         """
-        PATCH a credential — the rotation path.
+        PATCH a credential, changing only the attributes you pass.
 
-        Pass ``password="..."`` to rotate a secret in place, which keeps the
-        credential id and therefore every job binding that points at it.
+        To rotate a secret, pass ``password="..."``. The credential id stays the
+        same, so every job bound to it keeps working.
         """
         if not fields:
             raise ConnectionError("update_credential needs at least one field")
@@ -1284,9 +1197,8 @@ class CivisConnector(BaseConnection):
         """
         Delete a credential.
 
-        ⚠ Check :meth:`credential_dependencies` first — deleting a credential a
-        scheduled job binds to breaks that job at its next run, silently until
-        then.
+        ⚠ Check :meth:`credential_dependencies` first. A scheduled job bound to a
+        deleted credential breaks at its next run, with no earlier warning.
         """
         self._request("DELETE", f"/credentials/{credential_id}")
         logger.warning(f"Deleted Civis credential {credential_id}")
@@ -1302,37 +1214,33 @@ class CivisConnector(BaseConnection):
 
     @retry_civis_operation
     def list_projects(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
-        """List Civis projects (its folder/grouping concept, unrelated to ours)."""
+        """List Civis projects (Civis' own folder concept, unrelated to ours)."""
         return list(self._paginate("/projects", params=_clean(limit=limit)))
 
     @retry_civis_operation
     def list_databases(self) -> List[Dict[str, Any]]:
-        """List database remote hosts. CC sees exactly one: ``TMC`` (id 815)."""
+        """List database remote hosts. CC sees only ``TMC`` (id 815)."""
         return self._request("GET", "/databases") or []
 
     @retry_civis_operation
     def list_remote_hosts(self) -> List[Dict[str, Any]]:
         """
-        List remote hosts — the platform's outbound connections.
+        List remote hosts, the platform's outbound connections.
 
         Includes the BigQuery JDBC host for our own warehouse
-        (``[PROD] Member Project - COM`` → ``proj-tmc-mem-com``), the TMC
-        Redshift, and the GitHub/Google connections jobs authenticate through.
+        (``[PROD] Member Project - COM`` → ``proj-tmc-mem-com``), the TMC Redshift,
+        and the GitHub/Google connections jobs authenticate through.
         """
         return self._request("GET", "/remote_hosts") or []
 
     @retry_civis_operation
     def list_users(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
-        """List platform users. Shared tenant: this is all of TMC, not just CC."""
+        """List platform users: all of TMC, not just CC."""
         return list(self._paginate("/users", params=_clean(limit=limit)))
 
     @retry_civis_operation
     def organization_admins(self) -> List[Dict[str, Any]]:
-        """
-        List the tenant's org admins — i.e. who to escalate to.
-
-        On CC's tenant these are TMC staff, not Common Cause staff.
-        """
+        """List the tenant's org admins, i.e. who to escalate to (TMC staff, not CC)."""
         return self._request("GET", "/users/me/organization_admins") or []
 
     @retry_civis_operation
@@ -1374,25 +1282,19 @@ def describe_schedule(
     """
     Render a Civis ``schedule`` dict as a short human string.
 
-    Civis schedules are not cron — they are a set-product of days, hours and
-    minutes, plus two special forms this handles:
-    ``scheduledRunsPerHour`` (interval-style) and ``scheduledDaysOfMonth``
-    (monthly, which is easy to render as "unknown days" if you only look at
-    ``scheduledDays``).
+    Civis schedules are not cron. They are a set product of days, hours and
+    minutes, so every hour at minutes [0, 30] means 48 runs a day. Two special
+    forms are also handled: ``scheduledRunsPerHour`` and ``scheduledDaysOfMonth``.
 
     Args:
         schedule: The ``schedule`` block from a job, script or workflow.
-        time_zone: The owning object's ``timeZone``, appended when given. The
-            schedule fires in the *account's* zone, so passing this is what
-            makes the output unambiguous.
+        time_zone: The owning object's ``timeZone``, appended when given. Pass it
+            to make the output unambiguous.
 
     Returns:
         Strings like ``"daily 06:45 America/New_York"``, ``"Su 02:00"``,
-        ``"MoWeFr 04:30, 16:30"``, ``"monthly day 1 03:00"``, ``"4x/hour"``, or
-        ``"not scheduled"``. Weekdays render as two letters so a multi-day
-        schedule stays compact. Hours and minutes are a set product, so a
-        schedule on every hour at minutes [0, 30] renders as ``"daily every
-        hour at :00, :30"`` and means 48 runs a day.
+        ``"MoWeFr 04:30, 16:30"``, ``"daily every hour at :00, :30"``,
+        ``"monthly day 1 03:00"``, ``"4x/hour"``, or ``"not scheduled"``.
 
     Examples:
         >>> describe_schedule({"scheduled": True, "scheduledDays": [0, 1, 2, 3,
@@ -1410,20 +1312,12 @@ def describe_schedule(
     if runs_per_hour:
         return f"{runs_per_hour}x/hour{suffix}"
 
-    # A Civis schedule is the SET PRODUCT of hours and minutes, which this
-    # docstring says and this function did not do: it rendered minutes[0]
-    # against every hour and dropped the rest. So EP Form Exports, scheduled
-    # correctly on minutes [0, 30], described itself as plain hourly -- 48
-    # runs a day reported as 24. That is worse than an unhelpful string: the
-    # job matched its spec, the rendering said it had drifted off it, and the
-    # fix nearly applied was to "restore" it to the hourly it already looked
-    # like (2026-10-28). A renderer that silently drops a field is evidence
-    # pointing the wrong way.
+    # Render every hour/minute pair. Showing only the first minute would make a
+    # twice-an-hour schedule look hourly.
     hours = sorted(schedule.get("scheduledHours") or [])
     minutes = sorted(schedule.get("scheduledMinutes") or [0])
     if len(hours) == 24:
-        # Every hour: spelling out 24 (or 48) clock times buries the only
-        # thing that distinguishes these schedules, which is the minutes.
+        # Every hour: show only the minutes, not 24 or more clock times.
         times = "every hour at " + ", ".join(f":{m:02d}" for m in minutes)
     else:
         times = ", ".join(
@@ -1441,8 +1335,8 @@ def describe_schedule(
     if len(days) == 7:
         when = "daily"
     elif not days:
-        # Scheduled with no day selected: it will not fire. Say so rather than
-        # rendering an empty string that reads like "daily".
+        # No day selected means it will not fire; an empty string here would
+        # read like "daily".
         return f"scheduled but no day selected ({times}){suffix}"
     else:
         when = "".join(_DAY_NAMES[d][:2] for d in sorted(days) if 0 <= d <= 6)
@@ -1459,26 +1353,22 @@ def build_schedule(
     """
     Build a Civis ``schedule`` dict for :meth:`CivisConnector.update_container`.
 
-    Remember that the times are interpreted in the owning account's timezone —
-    set ``time_zone`` on the object itself if you need it to be explicit.
+    Times are in the owning account's timezone. Set ``time_zone`` on the object
+    itself to make it explicit.
 
     Args:
         hours: Hour or list of hours (0–23) to fire at.
-        minute: Minute past the hour. Civis takes a list; a single value is the
-            normal case, so this is scalar for convenience.
+        minute: Minute past the hour (one value only).
         days: Weekday or list of weekdays, 0=Sunday … 6=Saturday. Defaults to
             all seven (daily).
-        days_of_month: Day-of-month or list, for a monthly schedule. Mutually
-            exclusive with a weekday schedule in practice.
-        runs_per_hour: Interval form — fire N times an hour instead of at set
-            times. ``hours`` then says WHICH hours the interval runs in; left
-            empty it means all 24. Civis rejects an enabled schedule whose
-            ``scheduledHours`` is empty (400 "Scheduled Hours can't be empty"),
-            so the interval form cannot be sent without them. ``minute`` is
-            ignored here: Civis never stores ``scheduledRunsPerHour`` — it
-            expands it into ``scheduledMinutes`` (4 → [0, 15, 30, 45]) — and if
-            minutes are sent too, they win and the interval is silently dropped
-            (verified live 2026-10-09: rph=4 with minutes [0] stored as hourly).
+        days_of_month: Day-of-month or list, for a monthly schedule. Not meant to
+            be combined with weekdays, but the default ``days`` still sends all
+            seven; pass ``days=[]`` to send none.
+        runs_per_hour: Fire N times an hour instead of at a set minute, during
+            ``hours`` (all 24 if empty; Civis rejects an enabled schedule with
+            no hours). ``minute`` is then ignored and no minutes are sent: Civis
+            expands the interval into minutes itself (4 → [0, 15, 30, 45]), and
+            if minutes are sent too, it silently drops the interval.
 
     Returns:
         A schedule dict ready to send.
@@ -1518,23 +1408,17 @@ UNSCHEDULED: Dict[str, Any] = {"scheduled": False}
 
 
 def _clean(**kwargs: Any) -> Dict[str, Any]:
-    """Drop None values, so optional args don't become literal query params."""
+    """Drop None values, so unset optional args are not sent."""
     return {k: v for k, v in kwargs.items() if v is not None}
 
 
 def _lower_bools(params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """
-    Lowercase boolean QUERY params — ``True`` -> ``"true"``.
+    Lowercase boolean QUERY params: ``True`` -> ``"true"``.
 
-    ``requests`` stringifies ``True`` as ``"True"``, which Civis accepts on some
-    filters and rejects on others: ``archived=False`` comes back
-    ``400 Invalid archived status 'False'``, so every docstring here promising
-    ``archived=False`` works was wrong until this existed. Found 2026-08-28, when
-    a duplicate-name check swallowed that 400 and read the answer as "no
-    duplicate" — the guard failed open and created a real job.
-
-    Applied at the query-param boundary only. JSON bodies keep real booleans,
-    which is what the API wants there (``{"scheduled": false}``).
+    ``requests`` sends ``True`` as ``"True"``, which Civis rejects on some filters,
+    e.g. ``400 Invalid archived status 'False'``. JSON bodies keep real booleans,
+    which is what the API wants there.
     """
     if not params:
         return params
@@ -1546,11 +1430,9 @@ def _lower_bools(params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 def _camelize(fields: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Convert snake_case keys to the camelCase the Civis API expects.
+    Convert top-level snake_case keys to the camelCase the Civis API expects.
 
-    Keys that are already camelCase (no underscore) pass through untouched, so
-    callers can use either spelling — or reach for an attribute this connector
-    has never heard of.
+    Keys with no underscore pass through, so callers can use either spelling.
     """
     out: Dict[str, Any] = {}
     for key, value in fields.items():
@@ -1563,11 +1445,9 @@ def _camelize(fields: Dict[str, Any]) -> Dict[str, Any]:
 
 def _parse_retry_after(headers: Any) -> int:
     """
-    Extract a retry-after duration in seconds from a rate-limit response.
+    Return the Retry-After header in seconds, or 60 if absent or unparseable.
 
-    Civis' budget is hourly, so an exhausted quota can mean a long wait; this
-    reports what the header says and falls back to 60s when it says nothing,
-    leaving the decorator to decide how long to actually sleep.
+    The budget is hourly, so this can be long; the retry decorator caps the wait.
     """
     retry_after = headers.get("Retry-After")
     if retry_after:

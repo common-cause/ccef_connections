@@ -130,11 +130,7 @@ def connected(connector):
 
 @pytest.fixture
 def no_sleep():
-    """Neutralize tenacity's backoff so retry tests don't actually wait.
-
-    Required by the house rule in CLAUDE.md: any test that exercises a
-    decorated retry path must patch this, or the suite spends minutes asleep.
-    """
+    """Skip tenacity's backoff. Any test of a decorated retry path needs this."""
     with patch("tenacity.nap.time.sleep") as slept:
         yield slept
 
@@ -190,12 +186,7 @@ class TestConnection:
 
 class TestErrorMapping:
     def test_401_names_key_expiry_as_the_likely_cause(self, connected):
-        """A 401 from Civis is usually an EXPIRED key, not a wrong one.
-
-        Keys are capped at 30 days with no service-account alternative, so
-        expiry is the routine end-state. The error text has to say so, or every
-        expiry gets debugged as an auth misconfiguration.
-        """
+        """Keys expire within 30 days, so the error text must name expiry as the likely cause."""
         connected._session.request.return_value = _make_response(
             401, text='{"error":"unauthenticated"}'
         )
@@ -235,9 +226,7 @@ class TestErrorMapping:
         assert connected._request("DELETE", "/jobs/1/runs/2") is None
 
     def test_get_404_returns_none_so_lookups_can_say_not_found(self, connected):
-        """`get_container` promises None for a missing object, so a GET-404 must
-        not raise -- otherwise every "does this job exist" check is a try/except.
-        """
+        """`get_container` promises None for a missing object, so a GET 404 must not raise."""
         connected._session.request.return_value = _make_response(
             404, text='{"error":"not_found"}', content=b'{"error":"not_found"}'
         )
@@ -245,11 +234,7 @@ class TestErrorMapping:
         assert connected.get_job(999999999) is None
 
     def test_non_get_404_still_raises(self, connected):
-        """A 404 on a write means the write went nowhere.
-
-        Swallowing it would report success for something that never happened, so
-        the GET-only exemption must not leak to other verbs.
-        """
+        """A write that got a 404 did nothing, so it must raise."""
         connected._session.request.return_value = _make_response(
             404, text='{"error":"not_found"}', content=b'{"error":"not_found"}'
         )
@@ -331,12 +316,7 @@ class TestPagination:
         assert sent["limit"] == CIVIS_MAX_PAGE_SIZE
 
     def test_limit_caps_total_items_not_page_size(self, connected):
-        """`limit=3` means three items, and must not walk the whole history.
-
-        Treating it as page size made `list_runs(job, limit=3)` return all 30
-        runs of a daily job -- surprising, and it spends the hourly request
-        budget paging through history the caller did not ask for.
-        """
+        """`limit` counts items, not page size, and must not page through the whole history."""
         connected._session.request.return_value = _list_page(
             [{"id": i} for i in range(50)], total_pages=10
         )
@@ -405,12 +385,7 @@ class TestIdentityAndKeyStatus:
     def test_api_key_status_ignores_expired_keys_when_an_active_one_exists(
         self, connected
     ):
-        """A long-lived account accumulates dead keys.
-
-        The real account had a 2020 'Test API Key' sitting next to the live one;
-        picking the soonest expiry across *all* keys would have reported the
-        connection as years expired while it worked fine.
-        """
+        """An old expired key next to the live one must not make the connection look expired."""
         connected._me_cache = _me()
         stale = _key_record(name="Test API Key", days=-2000, expired=True,
                             active=False, key_id=27859680)
@@ -423,11 +398,7 @@ class TestIdentityAndKeyStatus:
         assert status["ambiguous"] is False
 
     def test_api_key_status_flags_ambiguity_and_picks_soonest_expiry(self, connected):
-        """With two live keys we cannot know which one authenticated us.
-
-        Reporting the soonest expiry is the safe direction (warns early); the
-        ambiguous flag is what lets a caller say so out loud.
-        """
+        """With two live keys we cannot know which one we used: report the soonest expiry and say so."""
         connected._me_cache = _me()
         connected._session.request.return_value = _make_response(
             200, [_key_record(name="A", days=25, key_id=1),
@@ -464,12 +435,7 @@ class TestIdentityAndKeyStatus:
         assert status["key_count"] == 0
 
     def test_is_mine_true_for_own_object_false_for_neighbours(self, connected):
-        """Listing endpoints return other TMC member orgs' jobs.
-
-        The key carries full 'manage' permission, so "can I write this" and
-        "should I" are different questions; this is the cheap answer to the
-        second one.
-        """
+        """Listings include other TMC member orgs' jobs, and our key can write to them."""
         connected._me_cache = _me()
         assert connected.is_mine(_container()) is True
         assert connected.is_mine(
@@ -480,13 +446,7 @@ class TestIdentityAndKeyStatus:
     def test_is_mine_handles_credentials_which_carry_user_not_author(
         self, connected
     ):
-        """Credentials have no `author` block — they carry `user` and `owner`.
-
-        Regression for 2026-09-02: is_mine() checked only `author`, so it
-        returned False for our own credentials, and an ownership guard built on
-        it refused every legitimate rotation. Shape taken from live credential
-        39428.
-        """
+        """Credentials carry `user` and `owner`, not `author`."""
         connected._me_cache = _me()
         own_credential = {
             "id": 39428,
@@ -529,14 +489,7 @@ class TestJobs:
         assert connected._session.request.call_args.kwargs["params"]["scheduled"] == "true"
 
     def test_list_jobs_archived_false_is_lowercased(self, connected):
-        """A Python bool must reach the wire as "false", not "False".
-
-        Civis rejects the capitalized form outright — `400 Invalid archived
-        status 'False'` — so `archived=False`, which every docstring here offers,
-        was a guaranteed error until _lower_bools existed. Found 2026-08-28 when a
-        duplicate-name guard swallowed that 400 and read it as "no duplicate",
-        then created a real duplicate of a production job.
-        """
+        """Civis rejects "False" with a 400, so a Python bool must be sent as "false"."""
         connected._session.request.return_value = _list_page([])
         connected.list_jobs(q="Some Job", archived=False)
         params = connected._session.request.call_args.kwargs["params"]
@@ -544,11 +497,7 @@ class TestJobs:
         assert params["q"] == "Some Job"
 
     def test_json_bodies_keep_real_booleans(self, connected):
-        """The lowercasing is a QUERY-param concern only.
-
-        A JSON body wants a real `false` — `{"scheduled": "false"}` is a string
-        where the API expects a boolean — so the coercion must not reach it.
-        """
+        """Lowercasing is for query parameters only: a JSON body needs a real boolean."""
         connected._session.request.return_value = _make_response(
             200, {"id": 7, "name": "x", "schedule": {"scheduled": False}}
         )
@@ -576,11 +525,7 @@ class TestJobs:
         assert args.args[1].endswith(f"/jobs/{JOB_ID}/runs")
 
     def test_run_job_is_not_retried(self, connected, no_sleep):
-        """A replayed POST /runs starts a SECOND job run.
-
-        Every other read here retries 429; this must not, and a bare 429 has to
-        surface on the first attempt.
-        """
+        """A replayed POST /runs starts a second job run, so even a 429 must surface at once."""
         connected._session.request.return_value = _make_response(
             429, headers={"Retry-After": "1"}
         )
@@ -605,12 +550,7 @@ class TestJobs:
     def test_container_runs_uses_the_endpoint_that_reports_resource_peaks(
         self, connected
     ):
-        """maxMemoryUsage/maxCpuUsage exist ONLY on the container run endpoint.
-
-        Verified live 2026-08-20: /jobs/{id}/runs returns a minimal run object.
-        Those two peaks are the whole basis for sizing a dbt job, so the method
-        that promises them has to hit the right path.
-        """
+        """maxMemoryUsage and maxCpuUsage exist only on the container run endpoint, not /jobs/{id}/runs."""
         connected._session.request.return_value = _list_page(
             [{"id": RUN_ID, "state": "succeeded", "maxMemoryUsage": 460.74,
               "maxCpuUsage": 132.02}]
@@ -679,11 +619,7 @@ class TestContainers:
             connected.update_container(JOB_ID)
 
     def test_camel_case_keys_pass_through_untouched(self, connected):
-        """Callers must be able to set an attribute this connector never named.
-
-        The API has 674 paths and gains fields faster than this wrapper does, so
-        an already-camelCase key is forwarded as-is rather than mangled.
-        """
+        """A camelCase key is forwarded as is, so callers can set fields this connector never named."""
         connected._session.request.return_value = _make_response(200, _container())
         connected.update_container(JOB_ID, someBrandNewField="x")
         assert connected._session.request.call_args.kwargs["json"] == {
@@ -763,12 +699,7 @@ class TestCredentials:
         assert body["username"] == "rkerth"
 
     def test_update_credential_does_not_log_the_secret(self, connected, caplog):
-        """Rotation is the main reason to PATCH a credential.
-
-        The log line has to be useful without becoming the place a secret ends
-        up on disk, so it names the fields changed and says '+password' rather
-        than printing it.
-        """
+        """The log names the fields changed, with "+password" in place of the value."""
         connected._session.request.return_value = _make_response(200, {})
         with caplog.at_level("INFO"):
             connected.update_credential(39428, password="rotated-value",
@@ -836,23 +767,14 @@ class TestDescribeSchedule:
         assert describe_schedule(s) == "MoWeFr 04:30, 16:30"
 
     def test_timezone_suffix_is_appended(self):
-        """Civis fires a schedule in the OWNING ACCOUNT's timezone, not UTC.
-
-        Rendering a time without the zone is how a 6am ET job gets documented
-        as 6am UTC.
-        """
+        """Civis fires a schedule in the owning account's timezone, not UTC, so the text must say which."""
         s = build_schedule(hours=6, minute=45)
         assert describe_schedule(s, "America/New_York") == (
             "daily 06:45 America/New_York"
         )
 
     def test_monthly_day_of_month(self):
-        """A real CC job ('AN/AB Tables Monthly Audit') uses this form.
-
-        Its scheduledDays list is empty, so a formatter that only looks at
-        weekdays renders it as unknown -- which is how it went missing from the
-        schedule rollup.
-        """
+        """A monthly schedule has an empty scheduledDays list, so weekdays alone cannot describe it."""
         s = build_schedule(hours=3, days=[], days_of_month=[1])
         assert describe_schedule(s) == "monthly day 1 03:00"
 
@@ -871,15 +793,7 @@ class TestDescribeSchedule:
         assert describe_schedule(s) == "daily ??:??"
 
     def test_every_minute_is_rendered_not_just_the_first(self):
-        """A schedule is the SET PRODUCT of hours and minutes.
-
-        This rendered minutes[0] against every hour and dropped the rest, so
-        EP Form Exports -- correctly scheduled every 30 minutes on minutes
-        [0, 30] -- described itself as plain hourly, 48 runs a day reported as
-        24. The damage is not a bad string: the job matched its spec, the
-        rendering said it had drifted off it, and the fix nearly applied was
-        to "restore" it to the hourly it already looked like (2026-10-28).
-        """
+        """A schedule fires at every combination of its hours and minutes: [0, 30] is not hourly."""
         s = {"scheduled": True, "scheduledDays": [0, 1, 2, 3, 4, 5, 6],
              "scheduledHours": list(range(24)), "scheduledMinutes": [0, 30]}
         out = describe_schedule(s)
@@ -924,22 +838,14 @@ class TestBuildSchedule:
         assert describe_schedule(s) == "daily 22:00"
 
     def test_runs_per_hour_without_hours_fills_all_24(self):
-        """Civis 400s an enabled schedule with empty scheduledHours.
-
-        The interval form used to send [] here, so every runs_per_hour
-        schedule was rejected (found 2026-10-09 scheduling job 372328831).
-        """
+        """Civis rejects an enabled schedule with empty scheduledHours."""
         for hours in (None, []):
             s = build_schedule(hours=hours, runs_per_hour=1)
             assert s["scheduledHours"] == list(range(24))
             assert s["scheduledRunsPerHour"] == 1
 
     def test_runs_per_hour_sends_no_minutes(self):
-        """Civis expands runs_per_hour INTO scheduledMinutes; sent minutes win.
-
-        Verified live 2026-10-09: rph=4 + minutes [0] was stored as hourly at
-        :00 with the interval discarded; rph=4 + minutes [] stored [0,15,30,45].
-        """
+        """Civis expands runs_per_hour into scheduledMinutes itself; minutes we send would override it."""
         s = build_schedule(hours=None, minute=15, runs_per_hour=4)
         assert s["scheduledMinutes"] == []
 
@@ -978,13 +884,9 @@ class TestHelpers:
 
 class TestSurface:
     def test_write_surface_is_pinned(self, connector):
-        """The set of mutators is pinned, so adding one is a deliberate edit.
+        """Adding a method that writes must be a deliberate edit to this list.
 
-        This connector deliberately carries FULL CRUD -- that was an explicit
-        call, made knowing the key holds 'manage' on a platform shared with 84
-        users across many TMC member orgs. The pin does not restrict what can be
-        added; it just means nobody widens the blast radius by accident, and the
-        list stays readable next to `is_mine`.
+        Our key can write to objects of many other TMC member orgs.
         """
         allowed = {
             # containers
@@ -1023,12 +925,7 @@ class TestSurface:
         assert actual == allowed
 
     def test_archive_is_offered_alongside_every_delete(self, connector):
-        """Archiving is reversible and keeps run history; deleting is not.
-
-        Civis itself deprecates DELETE on containers in favour of the archive
-        endpoints, so both must stay reachable -- a caller who only finds
-        `delete_container` will use it.
-        """
+        """Archiving is reversible and keeps run history, so it must exist beside every delete."""
         assert hasattr(connector, "set_job_archived")
         assert hasattr(connector, "set_workflow_archived")
 

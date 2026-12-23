@@ -1,52 +1,34 @@
 """
-Chariot connector for CCEF connections library.
+Chariot connector: read access to donations, deposits, payment sources, properties
+and organizations.
 
-Read access to Chariot donations, deposits, payment sources, properties and
-organizations, using direct HTTP via the requests library — no Chariot SDK, so
-this connector needs only the base install.
+Uses the requests library (there is no Chariot SDK), so it needs only the base
+install.
 
-Chariot is a DAF/workplace-giving aggregator: donors give through a fund sponsor
-(Daffy, Benevity, Fidelity Charitable…), Chariot collects the money and then
-transfers it to the recipient's bank in **deposits**. A deposit is the unit that
-reaches the bank; a donation is the unit that reaches the CRM.
+Chariot is a DAF/workplace-giving aggregator. Donors give through a fund sponsor
+(Daffy, Benevity, Fidelity Charitable…); Chariot collects the money and transfers it
+to the recipient's bank in **deposits**. A deposit is what reaches the bank; a
+donation is what reaches the CRM.
 
-⚠ **Amounts are in CENTS**, on both donations and deposits. `amount_gross` of
-18000 is $180.00. Use :func:`dollars`.
+⚠ **Amounts are in CENTS**, on both donations and deposits. Use :func:`dollars`.
 
-⚠ **Two access paths existed and only this one should be used.** There is also a
-claude.ai MCP connector for Chariot; its OAuth token expires every few days and
-it is unreachable from a script. The REST key this connector uses carries over
-between sessions and is the documented default (CCEF, 8 September 2026).
+⚠ **The base path is `/v1/`.** The published docs advertise `/api/...` paths, which
+404 with this key.
 
-⚠ **The base path is `/v1/`.** The published Chariot docs advertise `/api/...`
-paths; those 404 against this key. Verified 2 and 8 September 2026.
+Chariot's claude.ai MCP connector is not a substitute for this one: its OAuth token
+expires every few days, and a script cannot reach it.
 
 ## The gift date: ``effective_date``
 
 A donation's ``effective_date`` (``2026-12-17T00:00:00Z``, midnight UTC) is the
-dashboard's **Created On**: the grant's own date. Use :func:`effective_date`.
-Chariot added it to REST between September and December 2026. On 17 December 2026
-it was on all 395 of CCEF's donations and equal to the UI export's Created On on
-all 390 checked, workplace giving (Benevity, YourCause, CyberGrants, Colorado
-Gives) included.
+dashboard's **Created On**: the grant's own date. Read it with :func:`effective_date`.
 
-⚠ **``created_at`` is NOT the gift date.** It is when Chariot created the record:
-for workplace giving, the day the batched disbursement arrived, weeks after the
-grant (donation ``donation_01m092nx…``: Created On 2026-08-18, ``created_at``
-2026-08-31). Before ``effective_date`` existed, the only source for the real date
-was the UI CSV export.
+⚠ **``created_at`` is NOT the gift date.** It is when Chariot created the record. For
+workplace giving that is the day the batched disbursement arrived, weeks after the
+grant.
 
-⚠ **``effective_date`` can move.** A DAF gift is re-dated to the day it settles
-(seen November 2026: Created On 11/03, then 11/05 once settled). Read it fresh
-rather than storing it once.
-
-## Pagination
-
-Cursor-based on ``next_page_token``. ⚠ **The results key is not uniform**:
-donations, deposits, payment sources, properties and grants return ``results``;
-organizations returns ``items``. :meth:`_paginate` takes the key as an argument
-for that reason — assuming ``results`` everywhere silently yields nothing from
-``/v1/organizations``.
+⚠ **``effective_date`` can move.** A DAF gift is re-dated to the day it settles, so
+read it fresh rather than storing it once.
 """
 
 import logging
@@ -71,16 +53,14 @@ TimeLike = Union[date, datetime, str]
 
 
 def dollars(cents: Optional[int]) -> float:
-    """Chariot money as dollars. ⚠ Every amount on the API is in cents."""
+    """Chariot money as dollars. Every amount on the API is in cents."""
     return round((cents or 0) / 100.0, 2)
 
 
 def _as_dt(value: Optional[str]) -> Optional[datetime]:
-    """An ISO-8601 Chariot timestamp as an aware datetime, or None.
+    """An ISO-8601 Chariot timestamp as an aware datetime, or None if it can't be parsed.
 
-    Chariot mixes precision — ``2026-08-31T12:31:35Z`` on a settlement against
-    ``2026-09-08T13:10:48.834223Z`` on a deposit — so this normalises both rather
-    than letting a caller pick one format and trip over the other.
+    Chariot sends some timestamps with fractional seconds and some without.
     """
     if not value:
         return None
@@ -101,8 +81,8 @@ def _as_day(value: TimeLike) -> str:
     return str(value)[:10]
 
 
-# Platforms that batch a disbursement days or weeks after the grant is effective.
-# ⚠ Workplace-giving intermediaries, not DAF sponsors — see `effective_date`.
+# Workplace-giving platforms (not DAF sponsors) that batch a disbursement days or weeks
+# after the grant is effective. See `effective_date`.
 DELAYED_PLATFORMS = frozenset({"benevity", "yourcause", "cybergrants", "america's charities"})
 
 
@@ -110,35 +90,22 @@ def effective_date(donation: Dict[str, Any]) -> Dict[str, Any]:
     """The date a Chariot gift is effective, and whether it can be trusted.
 
     Returns ``{"date": "YYYY-MM-DD" | None, "certain": bool, "platform": str,
-    "why": str}``.
+    "why": str}``. Use ``date`` when ``certain`` is True; ``certain=False`` means the
+    date needs Chariot's UI export or a person.
 
-    The donation's own ``effective_date`` (the dashboard's Created On) when it has
-    one: certain, whatever the platform. Without it (a record from before Chariot
-    added the field, or a test fixture) this falls back to ``created_at``, as below.
+    When the donation has its own ``effective_date`` (the dashboard's Created On),
+    that is the answer and it is certain. An older record without one falls back to
+    ``created_at``:
 
-    ⚠ **`created_at` is the effective date for DAF platforms and NOT for workplace
-    giving.** Measured 9 September 2026 against the 12 donations whose true
-    ``Created On`` is known from a Chariot UI export:
+    - A DAF sponsor sends each grant as it issues it, so ``created_at`` is the same
+      day: certain.
+    - A platform in ``DELAYED_PLATFORMS`` pays out in batches, so ``created_at`` can be
+      weeks late: not certain. The true date is only in the UI export or in the
+      vendor's disbursement report, which the API can't download
+      (``/v1/files/{id}`` gives metadata only).
 
-        Daffy / Groundswell / TIFIN   11 of 11 match created_at exactly
-        Benevity                       1 of 1  DIFFERS - effective 2026-08-18,
-                                               created_at 2026-08-31
-
-    A DAF sponsor sends the grant as it issues it, so Chariot creates the record the
-    same day. A workplace-giving intermediary accumulates matches and disburses in a
-    batch, so Chariot first sees the gift weeks after it was effective.
-
-    For a delayed platform ``created_at`` can't give the true date: without
-    ``effective_date`` it was only in the vendor's disbursement report, attached as
-    an artifact the API can't download (``/v1/files/{id}`` gives metadata only), or
-    in a UI export.
-
-    ⚠ **Do not average this risk away.** Workplace giving was **90% of August 2026's
-    Chariot money** ($214.39 of $239.39) on one row out of two. Being wrong on the
-    minority of *rows* can still be wrong on the majority of *dollars*.
-
-    A caller that needs the batch date should use ``date`` when ``certain`` is True,
-    and treat ``certain=False`` as "this needs the export or a human".
+    ⚠ Don't skip the uncertain rows because they are few: workplace giving can be most
+    of a month's Chariot money.
     """
     plat = ((donation.get("platform") or {}).get("name") or "").strip()
     effective = (donation.get("effective_date") or "")[:10] or None
@@ -166,9 +133,8 @@ class ChariotConnector(BaseConnection):
 
         CHARIOT_API_KEY_PASSWORD={"key":"sk_live_..."}
 
-    Single-field JSON — no ``api_name``, because one credential is one Chariot
-    membership. CCEF's key carries exactly one: Common Cause Education Fund
-    (EIN 31-1705370), so this is **C3 only**; there is no C4 org on it.
+    One credential is one Chariot membership. CCEF's key covers only Common Cause
+    Education Fund (EIN 31-1705370), so this is **C3 only**; there is no C4 org on it.
 
     Examples:
         >>> chariot = ChariotConnector()
@@ -181,29 +147,24 @@ class ChariotConnector(BaseConnection):
 
     def __init__(self, sandbox: bool = False) -> None:
         """
-        Initialize the Chariot connector.
-
         Args:
-            sandbox: Use the sandbox host instead of live. The credential is
-                environment-specific — a live key does not authenticate against
-                sandbox — so this is not a dry-run switch for production data.
+            sandbox: Use the sandbox host instead of live. This is not a dry-run
+                switch for production data: a live key does not work on sandbox.
         """
         super().__init__()
         self._key: Optional[str] = None
         self._base = CHARIOT_SANDBOX_BASE if sandbox else CHARIOT_API_BASE
 
-    # ── Connection lifecycle ──────────────────────────────────────────
-
     def connect(self) -> None:
         """
-        Load the Chariot key and verify it against the API.
+        Load the Chariot key and verify it with a one-row ``/v1/deposits`` read.
 
-        Verified with a one-row ``/v1/deposits`` read rather than a bare reachability
-        check: an unauthenticated request to this host still returns a routed
-        response, so only a real resource read proves the key works.
+        A plain reachability check would prove nothing, because this host answers
+        unauthenticated requests too.
 
         Raises:
-            AuthenticationError: If the key is missing or rejected
+            CredentialError: If the key is missing
+            AuthenticationError: If Chariot rejects the key
             ConnectionError: If the API is unreachable
         """
         self._key = self._credential_manager.get_chariot_key()
@@ -212,7 +173,7 @@ class ChariotConnector(BaseConnection):
         logger.info("Connected to Chariot (%s)", self._base)
 
     def disconnect(self) -> None:
-        """Release the key. There is no session to close — the API is stateless."""
+        """Forget the key. There is no session to close."""
         self._key = None
         self._is_connected = False
 
@@ -224,8 +185,6 @@ class ChariotConnector(BaseConnection):
         except Exception as exc:  # noqa: BLE001 - health checks report, never raise
             logger.warning("Chariot health check failed: %s", exc)
             return False
-
-    # ── Plumbing ──────────────────────────────────────────────────────
 
     def _headers(self) -> Dict[str, str]:
         if not self._key:
@@ -241,7 +200,7 @@ class ChariotConnector(BaseConnection):
         Make one Chariot API request.
 
         Raises:
-            AuthenticationError: 401 or 403
+            AuthenticationError: 401 or 403, or connect() has not been called
             RateLimitError: 429
             ConnectionError: any other error status, or an unreachable API
         """
@@ -266,9 +225,7 @@ class ChariotConnector(BaseConnection):
                 retry_after=retry_after,
             )
         if resp.status_code == 404:
-            # ⚠ Worth its own message: the published docs advertise `/api/...`
-            # paths that do not exist on this key, and a bare "404" sends people
-            # looking at their credential instead of their path.
+            # Has its own message so that people check the path, not the credential.
             raise ConnectionError(
                 f"Chariot has no route for {method} {path} (404). The live prefix "
                 f"is /v1/ — the published /api/... paths do not resolve. "
@@ -290,14 +247,15 @@ class ChariotConnector(BaseConnection):
                   limit: Optional[int] = None,
                   results_key: str = "results") -> List[Dict[str, Any]]:
         """
-        Walk a Chariot list endpoint to completion.
+        Collect every page of a Chariot list endpoint, following ``next_page_token``.
 
-        ⚠ ``results_key`` is a parameter because Chariot is not consistent:
-        ``/v1/organizations`` returns ``items`` where everything else returns
-        ``results``. Hardcoding ``results`` makes that endpoint look empty.
-
-        ⚠ ``limit`` is a **total cap on records**, not a page size — the same
-        convention the other connectors here use.
+        Args:
+            path: API path, e.g. "/donations"
+            params: Query parameters for every page
+            limit: Return at most this many records in total (not a page size)
+            results_key: ``/v1/organizations`` returns ``items`` where every other
+                endpoint returns ``results``. The wrong key looks like an empty
+                result, not an error.
         """
         out: List[Dict[str, Any]] = []
         page = dict(params or {})
@@ -310,35 +268,31 @@ class ChariotConnector(BaseConnection):
             if limit is not None and len(out) >= limit:
                 return out[:limit]
             token = body.get("next_page_token")
-            # A server that echoes the same cursor would loop forever; stop instead.
+            # A server that repeats a cursor would loop forever.
             if not token or not batch or token in seen_tokens:
                 return out
             seen_tokens.add(token)
             page["page_token"] = token
 
-    # ── Reconciliation reads ──────────────────────────────────────────
-
     def list_deposits(self, start: Optional[TimeLike] = None,
                       end: Optional[TimeLike] = None,
                       limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """
-        Deposits — **money Chariot actually moved to the bank.**
+        Deposits: **money Chariot actually moved to the bank.**
 
-        This is the closest thing Chariot has to a bank statement, and it is what a
-        reconciliation against the receiving account compares to. Each carries
-        ``id``, ``status``, ``bank_created_at``, ``settled_at`` and a ``transfer``
-        block with ``amount`` (**cents**), ``currency``, ``type`` and ``description``.
+        Compare these to the receiving bank account. Each carries ``id``,
+        ``status``, ``bank_created_at``, ``settled_at`` and a ``transfer`` block with
+        ``amount`` (**cents**), ``currency``, ``type`` and ``description``.
 
-        ⚠ **Filtered client-side on ``settled_at``.** Chariot's deposits endpoint
-        exposes no date parameters, so a window is applied after fetching. That is
-        honest but not cheap: it walks every deposit each time. The volume is tiny
-        (12 in the account's whole history to September 2026), so this is fine —
-        revisit if that changes by orders of magnitude.
+        ⚠ **The window is applied after fetching**, because the endpoint has no date
+        parameters. Every call walks every deposit.
 
         Args:
-            start: Earliest ``settled_at`` (inclusive), date or ``YYYY-MM-DD``
+            start: Earliest ``settled_at`` (inclusive), date or ``YYYY-MM-DD``.
+                Deposits with no ``settled_at`` are left out of any window.
             end: Latest ``settled_at`` (inclusive)
-            limit: Stop after roughly this many records
+            limit: Fetch at most this many deposits. It applies **before** the
+                window, so combining the two can miss matching deposits.
 
         Returns:
             Deposit objects, oldest settlement first
@@ -361,29 +315,25 @@ class ChariotConnector(BaseConnection):
                        deposit_id: Optional[str] = None,
                        limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """
-        Donations — the gift-level records behind the deposits.
+        Donations: the gift-level records behind the deposits.
 
         Each carries ``amount_gross`` / ``amount_fee`` / ``amount_net`` (**cents**),
         ``attribution.primary_donor`` (name, email, address), the source platform,
-        and a ``settlement`` block naming the ``deposit_id`` that paid it out.
+        and a ``settlement`` block naming the ``deposit_id`` that paid it out. For the
+        gift date, use :func:`effective_date`, not ``created_at``.
 
-        ⚠ **``created_at`` is when Chariot created the record, not when the grant was
-        issued.** For ``donation_01m092nx…`` those are 31 August and 18 August. The
-        grant's own date is not on the API at all — see the module docstring.
+        ⚠ **A donation with no ``settlement`` has not been paid out yet.** Chariot
+        still holds the money.
 
-        ⚠ **A donation with no ``settlement`` has not been paid out yet.** That is a
-        real state, not missing data: the money is with Chariot and has not reached
-        the bank.
+        The filters are applied after fetching, so every call walks every donation.
 
         Args:
-            start: Earliest settlement date (inclusive); unsettled rows are excluded
-                whenever a window is given
+            start: Earliest settlement date (inclusive). Unsettled donations are left
+                out of any window.
             end: Latest settlement date (inclusive)
             deposit_id: Only donations settled by this deposit
-            limit: Stop after roughly this many records
-
-        Returns:
-            Donation objects
+            limit: Fetch at most this many donations. It applies **before** the
+                filters, so combining them can miss matching donations.
         """
         rows = self._paginate("/donations", limit=limit)
         lo = _as_day(start) if start is not None else None
@@ -414,11 +364,12 @@ class ChariotConnector(BaseConnection):
                              end: Optional[TimeLike] = None
                              ) -> Dict[str, List[Dict[str, Any]]]:
         """
-        Donations grouped by the deposit that settled them, for a settlement window.
+        Donations grouped by the ``deposit_id`` that settled them: one bank line, and
+        the gifts inside it.
 
-        The shape a reconciliation wants: one bank line, and the gifts inside it.
-        Donations not yet settled are grouped under ``""``, so money still held at
-        Chariot is visible rather than dropped.
+        ``start`` and ``end`` are settlement dates, as in :meth:`list_donations`. With
+        neither, donations not yet settled are grouped under ``""``. With either, they
+        are left out.
         """
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         for d in self.list_donations(start=start, end=end):
@@ -431,11 +382,12 @@ class ChariotConnector(BaseConnection):
         """
         Whether a deposit's transfer equals the net of the donations inside it.
 
-        Chariot's own invariant and the cheapest possible self-check: if these
-        disagree, either a donation is missing from the pull or the deposit carries
-        something the gift rows do not explain. Returns the two figures and their
-        difference in **dollars** rather than a bare bool, because the size of a
-        break is what tells you which of those it is.
+        If not, a donation is missing from the pull, or the deposit carries something
+        the gifts do not explain. The size of the difference helps tell which.
+
+        Returns:
+            Dict with ``deposit_id``, ``transfer``, ``donations_net``, ``difference``
+            (net minus transfer) and ``ties`` (bool). Money is in **dollars**.
         """
         transfer = dollars((deposit.get("transfer") or {}).get("amount"))
         net = round(sum(dollars(d.get("amount_net")) for d in donations), 2)
@@ -443,29 +395,20 @@ class ChariotConnector(BaseConnection):
                 "donations_net": net, "difference": round(net - transfer, 2),
                 "ties": abs(net - transfer) < 0.005}
 
-    # ── Reference data ────────────────────────────────────────────────
-
     def find_organizations(self, ein: Optional[str] = None,
                            limit: int = 25) -> List[Dict[str, Any]]:
         """
         Look a charity up in Chariot's organization directory.
 
-        ⚠⚠ **This is the WHOLE nonprofit registry, not "my organizations".** It is a
-        lookup table of every charity Chariot knows — the first page comes back
-        "Daughters of Zion INC" — so it says nothing about what this credential owns.
-        Do not use it to discover scope; use the donations that actually arrive.
+        ⚠ **This is the whole nonprofit registry, not "my organizations".** It says
+        nothing about what this credential covers.
 
-        ⚠ **Never page it unbounded.** An earlier version called ``_paginate`` with no
-        filter and walked the registry until a page returned **HTTP 500**. Always pass
-        an ``ein``, and note that ``limit`` here is a hard cap, not a cursor.
-
-        ⚠ Returns rows under ``items``, not ``results`` — the one endpoint that
-        differs.
+        Always pass an ``ein``. This reads a single page on purpose, because walking
+        the unfiltered registry ends in an HTTP 500.
 
         Args:
-            ein: Employer identification number, digits only (``"311705370"``).
-                CCEF resolves to ``Common Cause Education Fund``.
-            limit: Maximum rows to return
+            ein: Employer identification number, with or without the hyphen
+            limit: Maximum rows to return, up to 100
 
         Returns:
             Organization objects: ``id``, ``ein``, ``name``, ``classification``
@@ -484,8 +427,7 @@ class ChariotConnector(BaseConnection):
         """
         The custom properties defined on donations.
 
-        All six on CCEF's account are workflow enums — Synced to Finance, CRM status,
-        Review Status, Restriction Status, Assignee, Internal note. **None is a date**,
-        which is why the grant date cannot be recovered from here either.
+        On CCEF's account these are all workflow fields (Synced to Finance, CRM status,
+        Review Status, Restriction Status, Assignee, Internal note). None is a date.
         """
         return self._paginate("/properties", limit=limit)

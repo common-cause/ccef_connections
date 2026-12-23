@@ -276,11 +276,7 @@ class TestGetOrCreateSpreadsheet:
     def test_folder_scoped_query_is_correctly_constrained(
         self, mock_build, connected_connector, spreadsheet
     ):
-        """The Drive query must pin folder, mime type, and trashed=false.
-
-        A query missing any of these could match a same-named file elsewhere in
-        Drive and silently write to the wrong spreadsheet.
-        """
+        """Without all three conditions the query could match, and we could overwrite, another file."""
         drive = MagicMock()
         mock_build.return_value = drive
         drive.files.return_value.list.return_value.execute.return_value = {"files": []}
@@ -307,11 +303,7 @@ class TestGetOrCreateSpreadsheet:
     def test_folder_scoped_creation_targets_the_folder(
         self, mock_build, connected_connector, spreadsheet
     ):
-        """Creation goes through Drive with the folder as parent.
-
-        Creating via gspread instead would land the file in the service
-        account's own Drive and consume its quota.
-        """
+        """gspread would create the file in the service account's own Drive, using its quota."""
         drive = MagicMock()
         mock_build.return_value = drive
         drive.files.return_value.list.return_value.execute.return_value = {"files": []}
@@ -565,12 +557,7 @@ class TestWriteWorksheet:
     def test_keeps_a_spare_row_past_a_frozen_header(
         self, connected_connector, spreadsheet
     ):
-        """Sheets rejects deleting every non-frozen row.
-
-        A header-only export whose source has no rows yet is one row of data
-        on a tab whose row 1 format_header_row already froze. Shrinking it to
-        one row 400s, so the write must leave the freeze a row to sit above.
-        """
+        """Sheets rejects deleting every row that is not frozen, so a header-only tab keeps a spare."""
         ws = MagicMock()
         ws.frozen_row_count = 1
         spreadsheet.worksheet.return_value = ws
@@ -673,12 +660,7 @@ class TestFormatHeaderRow:
     def test_grows_a_header_only_tab_before_freezing(
         self, connected_connector, spreadsheet
     ):
-        """Sheets rejects freezing every visible row.
-
-        A newly provisioned export whose source has no rows yet is a 1-row
-        grid holding only its header, so the freeze would 400. Grow to 2
-        first; the blank row is harmless and the next write resizes to fit.
-        """
+        """Sheets rejects freezing every row, so a header-only tab grows to two first."""
         ws = MagicMock()
         ws.row_count = 1
         spreadsheet.worksheet.return_value = ws
@@ -784,18 +766,10 @@ class TestMoveToFolder:
 
 
 class TestRetry:
-    """These methods share retry_google_operation: 429 plus transient 5xx.
+    """These methods share retry_google_operation: 429 and transient 5xx.
 
-    The 5xx exemption (0.13.0) is specific to gspread, because gspread is the
-    only vendor library here with no retry of its own and a Sheets 503 is a
-    routine blip. It is safe because every gspread method under that decorator
-    is replay-safe: the creates are lookup-then-create (the decorator wraps the
-    WHOLE method, so a replay redoes the lookup and adopts anything a lost
-    response already created), and the writes clear-and-rewrite or set a single
-    cell, so they converge.
-
-    Anything permanent — 4xx, 501, WorksheetNotFound — must still surface on
-    the first attempt rather than be replayed.
+    Replaying a 5xx is safe because each method converges: creates look up first, and writes
+    clear and rewrite, or set one cell. Anything permanent must surface at once.
     """
 
     @staticmethod
@@ -824,14 +798,7 @@ class TestRetry:
     def test_retries_transient_gspread_5xx(
         self, mock_sleep, status_code, connected_connector, spreadsheet
     ):
-        """Regression guard for the ep-syncs volunteer-sheets job.
-
-        It failed on 5 of 8 consecutive nightly runs with a bare
-        ``APIError: [503]: The service is currently unavailable.`` and no 429
-        anywhere. Before 0.13.0 this surfaced on the first attempt, took the
-        target down, and exited the job non-zero — a red job most mornings,
-        which is indistinguishable from a real failure.
-        """
+        """A bare 503 with no 429 is retried."""
         connected_connector._client.open_by_key.side_effect = [
             self._api_error(status_code),
             spreadsheet,
@@ -855,11 +822,7 @@ class TestRetry:
 
     @patch("tenacity.nap.time.sleep")
     def test_gives_up_after_five_attempts(self, mock_sleep, connected_connector):
-        """A persistent 503 still terminates — it does not retry forever.
-
-        stop_after_attempt(5) with reraise=True, so the caller gets the real
-        APIError and can fall back to its own handling.
-        """
+        """After five attempts the caller gets the real APIError."""
         connected_connector._client.open_by_key.side_effect = self._api_error(503)
 
         with pytest.raises(gspread.exceptions.APIError):
@@ -938,12 +901,7 @@ class TestContextManager:
 
 class TestWriteSurface:
     def test_write_worksheet_is_destructive_by_design(self):
-        """Documented contract: write_worksheet clears the tab first.
-
-        Callers that must preserve neighbouring content use update_cell. If
-        write_worksheet ever stops clearing, that is a behavior change callers
-        depend on, not a fix.
-        """
+        """Callers rely on write_worksheet clearing the tab. To keep other content, use update_cell."""
         import inspect
 
         source = inspect.getsource(SheetsWriterConnector.write_worksheet)

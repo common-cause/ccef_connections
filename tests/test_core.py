@@ -287,14 +287,10 @@ class TestCredentialManager:
             assert cm.has_credential("EXISTS") is True
 
     def test_has_credential_returns_true_even_when_env_missing(self):
-        """has_credential returns True when the env var is absent.
+        """has_credential returns True even when the env var is absent.
 
-        NOTE: This reflects actual behaviour -- has_credential calls
-        get_credential(required=False) which returns None without raising,
-        so the try block always succeeds and returns True.  The method
-        would only return False if get_credential raised CredentialError
-        (which can happen for is_json=True with bad JSON, but not for a
-        simple missing env var with required=False).
+        get_credential(required=False) returns None without raising. Only bad JSON
+        (is_json=True) makes it raise, and has_credential return False.
         """
         with patch.dict("os.environ", {}, clear=True):
             cm = _make_manager()
@@ -474,11 +470,8 @@ class TestRetry:
 
 # ── Service-specific decorators ──────────────────────────────────────
 #
-# These tests must never actually sleep. The decorators carry real
-# exponential backoff (up to 60s per wait), so a retry-exhausting path costs
-# ~30s of wall clock if the sleep is left live. Patching
-# ``tenacity.nap.time.sleep`` works because tenacity's nap module resolves
-# ``time.sleep`` dynamically at call time.
+# Patch ``tenacity.nap.time.sleep`` in each of these: the decorators' real backoff is up
+# to 60s per wait.
 
 # Every decorator below is expected to retry rate limits and nothing else.
 SERVICE_DECORATORS = [
@@ -533,12 +526,7 @@ class TestServiceRetryDecorators:
 
     @patch("tenacity.nap.time.sleep")
     def test_does_not_retry_connection_error(self, mock_sleep, name, decorator):
-        """ConnectionError wraps a 4xx/5xx response — it must fail immediately.
-
-        Regression guard: these predicates once included bare ``Exception``,
-        which made every deterministic failure cost ~30s of backoff before
-        surfacing.
-        """
+        """ConnectionError wraps a 4xx/5xx response, so it must fail at once, without backoff."""
         call_count = 0
 
         @decorator
@@ -591,13 +579,7 @@ class TestServiceRetryDecorators:
 class TestGoogleRateLimitPredicate:
     """_is_google_retryable matches what is safe to replay for Google APIs.
 
-    The Google connectors do not translate HTTP status into our exception
-    hierarchy — gspread and google-cloud-bigquery raise their own types — so
-    this predicate is what keeps 429 handling alive for them.
-
-    Since 0.13.0 it also matches transient 5xx from gspread, and the asymmetry
-    with api_core is the point of several tests below: BigQuery's DML methods
-    share this decorator, so a 5xx there must NOT be replayed.
+    A 5xx is replayed for gspread, but not for BigQuery, whose DML shares this decorator.
     """
 
     @staticmethod
@@ -621,13 +603,8 @@ class TestGoogleRateLimitPredicate:
         assert _is_google_retryable(TooManyRequests("429")) is True
 
     def test_does_not_match_api_core_service_unavailable(self):
-        """A 503 through api_core is NOT safe to replay, unlike the gspread one.
-
-        BigQueryConnector.query / execute_dml / insert_rows sit under the same
-        decorator and carry MERGE/INSERT, so replaying a 5xx there could
-        double-apply a write. google-cloud-bigquery also retries transient
-        errors itself, so nothing is lost by declining here. This asymmetry is
-        deliberate — see _GSPREAD_TRANSIENT_STATUSES.
+        """BigQuery methods under this decorator carry MERGE and INSERT, so replaying a 5xx could
+        apply a write twice. google-cloud-bigquery retries transient errors itself.
         """
         from google.api_core.exceptions import ServiceUnavailable
 
@@ -638,11 +615,7 @@ class TestGoogleRateLimitPredicate:
 
     @pytest.mark.parametrize("status_code", [500, 502, 503, 504])
     def test_matches_transient_gspread_5xx(self, status_code):
-        """gspread has no retry of its own and a Sheets 503 is a routine blip.
-
-        Regression guard for the ep-syncs volunteer-sheets job, which failed on
-        5 of 8 consecutive nightly runs with a bare 503 and no 429 in sight.
-        """
+        """gspread has no retry of its own, and a Sheets 503 is routine."""
         assert _is_google_retryable(self._gspread_api_error(status_code)) is True
 
     @pytest.mark.parametrize("status_code", [400, 403, 404, 501])
@@ -665,10 +638,7 @@ class TestGoogleRateLimitPredicate:
         assert _is_google_retryable(exc) is False
 
     def test_degrades_gracefully_without_the_google_extras(self, monkeypatch):
-        """core.retry is imported by the base install, where neither the sheets
-        nor the bigquery extra is present. The vendor types resolve lazily for
-        exactly that reason, so a missing extra must contribute nothing rather
-        than raise ImportError."""
+        """The base install has neither google extra, so a missing one must not raise ImportError."""
         import builtins
 
         import ccef_connections.core.retry as retry_module
@@ -690,22 +660,14 @@ class TestGoogleRateLimitPredicate:
 
 
 class TestLazyImportRegistration:
-    """Every connector must be registered in BOTH _LAZY_IMPORTS maps.
+    """Every connector must be in both _LAZY_IMPORTS maps, or it imports from one path only.
 
-    Connectors lazy-load via PEP 562 ``__getattr__``, and the map is duplicated
-    in ``ccef_connections/__init__.py`` and
-    ``ccef_connections/connectors/__init__.py``. Registering in only one leaves
-    the connector importable from one path and not the other — ZendeskConnector
-    shipped that way and was missing from the top-level package entirely.
+    They are in ``ccef_connections/__init__.py`` and ``connectors/__init__.py``.
     """
 
     @staticmethod
     def _maps():
-        """Both maps, filtered to connectors.
-
-        The top-level map also carries ConfigManager, which is not a connector
-        and correctly has no entry in the connectors package.
-        """
+        """Both maps, without ConfigManager, which is not a connector."""
         import ccef_connections
         import ccef_connections.connectors as connectors_pkg
 

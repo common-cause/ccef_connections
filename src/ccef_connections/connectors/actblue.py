@@ -1,36 +1,26 @@
 """
-ActBlue connector for CCEF connections library.
+ActBlue connector: read-only access to the CSV API, the only programmatic export ActBlue
+offers entities. The API is asynchronous:
 
-Read-only access to the ActBlue CSV API — the only programmatic export ActBlue
-offers entities. It is asynchronous:
+  1. ``POST /csvs`` with a ``csv_type`` and date range starts an export and returns its
+     ``id``. Every POST is a real job on ActBlue's side.
+  2. ``GET /csvs/{id}`` returns ``status`` (``in_progress`` while running) and, when done,
+     a ``download_url`` that is valid for about 10 minutes.
+  3. The download is a plain CSV with one row per line item.
 
-  1. ``POST /csvs`` with ``csv_type`` + a date range starts an export job and
-     returns its ``id``. Every POST is a real job on ActBlue's side.
-  2. ``GET /csvs/{id}`` returns ``status`` (``in_progress`` while running) and,
-     when done, a ``download_url`` that is valid for about 10 minutes.
-  3. The download is a plain CSV (one row per line item).
+:meth:`ActBlueConnector.fetch_csv` does all three.
 
-Each ActBlue entity has its own credential, so the connector is built for one:
-``ActBlueConnector("c4")`` (Common Cause) reads ``ACTBLUE_C4_API_KEY_PASSWORD``,
-``ActBlueConnector("c3")`` (Common Cause Education Fund) reads
-``ACTBLUE_C3_API_KEY_PASSWORD``. Authentication is HTTP Basic with the
-credential's ``uuid`` and ``secret``, stored as ``{"uuid": ..., "secret": ...}``.
-There is no whoami endpoint; ``GET /csvs/<random uuid>`` answering 404 "CSV
-request not found" proves the key authenticates (401 = bad key).
+Each ActBlue entity has its own credential, ``{"uuid": ..., "secret": ...}``, sent as HTTP
+Basic auth: ``ActBlueConnector("c4")`` (Common Cause) reads ``ACTBLUE_C4_API_KEY_PASSWORD``
+and ``ActBlueConnector("c3")`` (Common Cause Education Fund) reads
+``ACTBLUE_C3_API_KEY_PASSWORD``.
 
-⚠ **TLS: every request goes through ``_http``, never bare ``requests``.** ActBlue's
-front door answers urllib3's default TLS context with an HTML "ActBlue — Forbidden" 403,
-whatever the headers or credential; the same request on Python's stdlib default context
-(``ssl.create_default_context()``) authenticates normally. Measured 17 Dec 2026, after
-the connector had read as 403 for both entities since early November while the key was
-fine (a wrong secret gets a JSON 401, not that page).
+**TLS: every request goes through ``_http``, never bare ``requests``.** ActBlue answers
+urllib3's default TLS context with an HTML "ActBlue — Forbidden" 403, whatever the
+credential. Python's stdlib default context works. A wrong secret is different: a JSON 401.
 
-Date ranges: ``date_range_start`` is inclusive, ``date_range_end`` exclusive,
-both ``YYYY-MM-DD``.
-
-The report types are the ones CC's BigQuery mirror (proj-tmc-mem-com
-.actblue_table) is loaded from: paid_contributions, refunded_contributions,
-managed_form_contributions, cancelled_recurring_contributions.
+Date ranges are ``YYYY-MM-DD``: ``date_range_start`` is inclusive, ``date_range_end``
+exclusive.
 """
 
 import csv
@@ -57,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 ACTBLUE_API_BASE = "https://secure.actblue.com/api/v1"
 
+# The reports CC's BigQuery mirror (proj-tmc-mem-com.actblue_table) is loaded from.
 CSV_TYPES = (
     "paid_contributions",
     "refunded_contributions",
@@ -68,8 +59,7 @@ DateLike = Union[str, date]
 
 
 class _StdlibTLSAdapter(HTTPAdapter):
-    """An adapter whose connections use Python's stdlib default TLS context instead of
-    urllib3's. ActBlue 403s urllib3's (see the module docstring)."""
+    """Uses Python's stdlib default TLS context, because ActBlue 403s urllib3's."""
 
     def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
         kwargs["ssl_context"] = ssl.create_default_context()
@@ -80,7 +70,7 @@ _SESSION: Optional[requests.Session] = None
 
 
 def _http(method: str, url: str, **kwargs: Any) -> requests.Response:
-    """Every ActBlue HTTP call: one shared session with the stdlib TLS adapter."""
+    """Make an ActBlue HTTP call on one shared session with the stdlib TLS adapter."""
     global _SESSION
     if _SESSION is None:
         session = requests.Session()
@@ -95,7 +85,7 @@ def _iso(d: DateLike) -> str:
 
 class ActBlueConnector(BaseConnection):
     """
-    ActBlue CSV API connector (read-only).
+    ActBlue CSV API connector (read-only). Methods connect on first use.
 
     Examples:
         >>> ab = ActBlueConnector("c4")
@@ -105,12 +95,13 @@ class ActBlueConnector(BaseConnection):
 
     def __init__(self, entity: str) -> None:
         """
-        Initialize the ActBlue connector.
-
         Args:
-            entity: ``"c4"`` (Common Cause) or ``"c3"`` (Common Cause
-                Education Fund) -- which entity's credential to use. Required:
-                the two see different contributions.
+            entity: Whose credential to use: ``"c4"`` (Common Cause) or ``"c3"``
+                (Common Cause Education Fund). It has no default because the two
+                see different contributions.
+
+        Raises:
+            ValueError: If ``entity`` is anything else
         """
         super().__init__()
         self.entity = str(entity).lower()
@@ -139,15 +130,16 @@ class ActBlueConnector(BaseConnection):
             raise ConnectionError(f"Failed to connect to ActBlue: {str(e)}") from e
 
     def disconnect(self) -> None:
-        """Clear the credential and connection state."""
         self._auth = None
         self._is_connected = False
         logger.debug("Disconnected from ActBlue")
 
     def health_check(self) -> bool:
         """
-        Verify the credential authenticates, without starting an export:
-        ``GET /csvs/<nil uuid>`` → 404 means authenticated.
+        Whether the credential authenticates. False if not connected yet.
+
+        ActBlue has no whoami endpoint, so this asks for an export that doesn't
+        exist: a 404 means the key works, and a bad key is a 401.
         """
         if not self._is_connected or not self._auth:
             return False
@@ -159,8 +151,6 @@ class ActBlueConnector(BaseConnection):
             return resp.status_code == 404
         except requests.RequestException:
             return False
-
-    # ── Internal helpers ──────────────────────────────────────────────
 
     def _ensure_connected(self) -> None:
         if not self._is_connected or not self._auth:
@@ -189,17 +179,21 @@ class ActBlueConnector(BaseConnection):
         except ValueError as e:
             raise ConnectionError(f"ActBlue returned non-JSON on {path}: {resp.text[:200]}") from e
 
-    # ── Public API ────────────────────────────────────────────────────
-
     @retry_actblue_operation
     def request_csv(self, csv_type: str, date_range_start: DateLike, date_range_end: DateLike) -> str:
         """
-        Start an export job. Returns the CSV request id.
+        Start an export job and return its CSV request id.
 
         Args:
             csv_type: One of :data:`CSV_TYPES`
             date_range_start: Inclusive start date (``YYYY-MM-DD`` or ``date``)
             date_range_end: Exclusive end date
+
+        Raises:
+            ValueError: If ``csv_type`` is not in :data:`CSV_TYPES`
+            AuthenticationError: On HTTP 401
+            RateLimitError: On HTTP 429, after 4 attempts
+            ConnectionError: On any other failure
         """
         if csv_type not in CSV_TYPES:
             raise ValueError(f"csv_type must be one of {CSV_TYPES}, got {csv_type!r}")
@@ -213,11 +207,16 @@ class ActBlueConnector(BaseConnection):
 
     @retry_actblue_operation
     def get_csv_status(self, csv_id: str) -> Dict[str, Any]:
-        """Poll an export job: ``{"id", "status", "download_url"?}``."""
+        """An export job's ``{"id", "status"}``, plus ``download_url`` once it is ready."""
         return self._request("GET", f"/csvs/{csv_id}")
 
     def wait_for_csv(self, csv_id: str, timeout: int = 600, poll_seconds: int = 5) -> str:
-        """Poll until the export is ready; return its download URL."""
+        """
+        Poll until the export is ready and return its download URL.
+
+        Raises:
+            ConnectionError: If the export fails, or isn't ready after ``timeout`` seconds
+        """
         deadline = time.monotonic() + timeout
         while True:
             status = self.get_csv_status(csv_id)
@@ -230,7 +229,7 @@ class ActBlueConnector(BaseConnection):
             time.sleep(poll_seconds)
 
     def download_csv(self, download_url: str) -> List[Dict[str, str]]:
-        """Download a finished export (URL valid ~10 min) and parse it into rows."""
+        """Download a finished export (the URL lasts about 10 minutes) and parse its rows."""
         try:
             resp = _http("GET", download_url, timeout=120)
         except requests.RequestException as e:
@@ -242,7 +241,11 @@ class ActBlueConnector(BaseConnection):
 
     def fetch_csv(self, csv_type: str, date_range_start: DateLike, date_range_end: DateLike,
                   timeout: int = 600) -> List[Dict[str, str]]:
-        """Request, wait for, and download one export. Returns its rows."""
+        """
+        Request, wait for, and download one export. Returns its rows.
+
+        Arguments are as in :meth:`request_csv`; ``timeout`` is as in :meth:`wait_for_csv`.
+        """
         csv_id = self.request_csv(csv_type, date_range_start, date_range_end)
         logger.info(f"ActBlue CSV {csv_id} requested ({csv_type} {date_range_start}..{date_range_end})")
         return self.download_csv(self.wait_for_csv(csv_id, timeout=timeout))

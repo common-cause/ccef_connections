@@ -1,22 +1,13 @@
 """
-Stripe connector for CCEF connections library.
+Stripe connector: read access to charges, refunds, disputes, payouts and balance
+transactions.
 
-Read access to Stripe charges, refunds, disputes, payouts and balance
-transactions, using direct HTTP via the requests library — no `stripe` SDK, so
-this connector needs only the base install.
+Uses the requests library, not the `stripe` SDK, so it needs only the base install.
 
-⚠ **Multi-account by design.** CCEF runs several Stripe accounts side by side
-(C3/Action Network, C4 main, and the online stores), and a Stripe API key is
-scoped to exactly one of them. One connector instance therefore holds a *map* of
-account name -> key, and every method takes an ``account=`` argument. That is
-what lets a caller sweep all of them in one pass rather than juggling
-connections.
-
-⚠ **`fee` and `net` live on balance transactions, not on charges.** For any
-reconciliation against a bank statement, use :meth:`list_balance_transactions`:
-a charge tells you the gross, only the balance transaction tells you what Stripe
-kept and what actually moved. This is the single most common way to get a Stripe
-reconciliation wrong.
+⚠ **`fee` and `net` are on balance transactions, not on charges.** To reconcile
+against a bank statement, use :meth:`StripeConnector.list_balance_transactions`. A
+charge gives only the gross; the balance transaction also says what Stripe kept and
+what actually moved.
 """
 
 import logging
@@ -36,29 +27,24 @@ STRIPE_API_BASE = "https://api.stripe.com/v1"
 # Stripe caps `limit` at 100 for every list endpoint.
 STRIPE_MAX_LIMIT = 100
 
-# A single connector holding one key uses this name, so callers that do not care
-# about multi-account can omit `account=` entirely.
+# The account name given to a single bare key. With one key configured, callers can
+# omit `account=`.
 DEFAULT_ACCOUNT = "default"
 
 TimeLike = Union[int, float, date, datetime]
 
 
 def _to_unix(value: TimeLike, *, end_of_day: bool = False) -> int:
-    """A Stripe `created` filter value from a datetime, date, or unix timestamp.
+    """A Stripe `created` filter value (unix seconds) from a datetime, date, or timestamp.
 
-    ⚠ **A bare `date` is interpreted in UTC**, because that is the clock Stripe
-    stamps `created` in. Passing a local-midnight datetime for a day boundary
-    will silently shift the window by the UTC offset — pass a `date` and let this
-    resolve it, or pass a timezone-aware datetime.
+    ⚠ **A bare `date` means that day in UTC**, the clock Stripe stamps `created` in.
+    A local-midnight datetime used as a day boundary shifts the window by the UTC
+    offset, so pass a `date` instead.
 
     Args:
         value: unix seconds, a `date`, or a `datetime` (naive is assumed UTC)
-        end_of_day: for a `date`, take 23:59:59 instead of 00:00:00, so that
-            `created[lte]` includes the whole day rather than only its first
-            instant
-
-    Returns:
-        Unix timestamp in seconds
+        end_of_day: for a `date`, use 23:59:59 instead of 00:00:00, so that
+            `created[lte]` includes the whole day
     """
     if isinstance(value, (int, float)):
         return int(value)
@@ -76,39 +62,33 @@ class StripeConnector(BaseConnection):
     """
     Stripe connector for reconciliation-grade read access.
 
-    **Credentials — one variable per Stripe account** (the preferred form, because
-    the meta-project reseeds a fixed set of named keys and this lets each account be
-    granted and rotated on its own)::
+    **Several accounts at once.** A Stripe API key belongs to one account, and CCEF
+    has several (C3/Action Network, C4 main, the online stores). One connector holds
+    a key for each, and every read takes ``account=``. You can omit it only when one
+    account is configured; otherwise the call raises ValueError.
+
+    **Credentials: one variable per Stripe account**::
 
         STRIPE_C3_CREDENTIALS_PASSWORD={"api_name":"stripeclaudec3","key":"rk_live_..."}
         STRIPE_C4_CREDENTIALS_PASSWORD={"api_name":"stripeclaudec4","key":"rk_live_..."}
 
-    The account name comes from the variable itself: ``STRIPE_C3_...`` -> ``"c3"``,
+    The account name comes from the variable: ``STRIPE_C3_...`` -> ``"c3"``,
     ``STRIPE_STORE_TX_...`` -> ``"store_tx"``. A combined map, or a single bare key
-    registered as ``"default"``, are also accepted — see
+    registered as ``"default"``, also works; see
     :meth:`CredentialManager.get_stripe_accounts`.
 
-    ⚠ **Restricted keys (`rk_...`) are recommended, and a least-privilege one will
-    not have every permission.** Charges, Refunds, Disputes, Payouts and Balance
-    transactions are what this connector reads; grant those. A missing permission
-    returns **403**, which this connector reports with the resource named, because
-    the Stripe dashboard is the only place to fix it.
+    **Use restricted keys (`rk_...`)** with read permission on Charges, Refunds,
+    Disputes, Payouts and Balance transactions. A 403 means the key is good but lacks
+    a permission, which can only be granted in the Stripe dashboard. A 401 means the
+    key itself is bad. Both raise AuthenticationError, with ``status_code`` set.
 
-    ⚠ **403 and 401 mean opposite things and are not conflated.** A 403 proves the
-    key is genuine and merely scope-limited, so :meth:`connect` warns and continues;
-    a 401 means the key itself is bad and raises. Refusing to connect over a missing
-    permission would make this unusable with exactly the keys it recommends —
-    verified against the real C3 key, which cannot read ``/account`` but reads all
-    five data resources.
+    List methods return newest first, as Stripe does, except where noted.
 
     Examples:
         >>> connector = StripeConnector()
         >>> connector.connect()
         >>> connector.accounts
         ['c3', 'c4']
-        >>> for name in connector.accounts:
-        ...     info = connector.get_account(name)
-        ...     print(name, info["id"], info.get("settings", {}))
         >>> charges = connector.list_charges(
         ...     start=date(2026, 8, 8), end=date(2026, 8, 15), account="c3"
         ... )
@@ -116,15 +96,11 @@ class StripeConnector(BaseConnection):
 
     def __init__(self, api_version: Optional[str] = None) -> None:
         """
-        Initialize the Stripe connector.
-
         Args:
-            api_version: Optional Stripe API version to pin (e.g. "2024-06-20").
-                Left as None the account's own default version is used. ⚠ Pinning
-                is worth doing for anything scheduled — an account-level version
-                bump in the Stripe dashboard would otherwise change this
-                connector's output with no code change — but pin a version you
-                have confirmed exists, because an unknown one is rejected.
+            api_version: Stripe API version to pin (e.g. "2024-06-20"). None uses
+                the account's default, so a version bump in the Stripe dashboard can
+                change this connector's output. Pin one for scheduled jobs, but
+                check that it exists: Stripe rejects an unknown version.
         """
         super().__init__()
         self._keys: Dict[str, str] = {}
@@ -132,19 +108,16 @@ class StripeConnector(BaseConnection):
         self._scope_limited: set = set()
         self._api_version = api_version
 
-    # ── Connection lifecycle ──────────────────────────────────────────
-
     def connect(self) -> None:
         """
-        Load the configured Stripe keys and verify each one against the API.
+        Load the configured Stripe keys and check every one against the API.
 
-        ⚠ Every configured key is checked, not just the first. A key that is
-        revoked, truncated on paste, or scoped to the wrong account is otherwise
-        found later by a caller who has already assumed the sweep was complete.
+        A key that authenticates but cannot read ``/account`` (403) is logged as a
+        warning and kept.
 
         Raises:
-            CredentialError: If STRIPE_CREDENTIALS_PASSWORD is missing or invalid
-            AuthenticationError: If any configured key is rejected
+            CredentialError: If no Stripe credential is set, or one is invalid
+            AuthenticationError: If Stripe rejects any configured key (401)
             ConnectionError: If the API is unreachable
         """
         records = self._credential_manager.get_stripe_accounts()
@@ -160,11 +133,8 @@ class StripeConnector(BaseConnection):
                     self._is_live(name),
                 )
             except AuthenticationError as e:
-                # ⚠ A 403 here is NOT a failure. It proves the key authenticated;
-                # the probe endpoint simply is not in its permissions. Least-
-                # privilege restricted keys routinely lack `/account`, and refusing
-                # to connect over that would defeat the point of recommending them.
-                # A 401 is a genuinely bad key and still raises.
+                # A 403 proves the key authenticated; restricted keys routinely
+                # lack `/account`. A 401 is a bad key and still raises.
                 if getattr(e, "status_code", None) != 403:
                     raise
                 self._scope_limited.add(name)
@@ -186,27 +156,19 @@ class StripeConnector(BaseConnection):
         logger.debug("Disconnected from Stripe")
 
     def health_check(self) -> bool:
-        """
-        Check that every configured account still answers.
-
-        Returns:
-            True if connected and all accounts are reachable, False otherwise
-        """
+        """Return True if connected and every configured account still answers."""
         if not self._is_connected or not self._keys:
             return False
         for name in self._keys:
             try:
                 self._request("GET", "/account", account=name)
             except AuthenticationError as e:
-                # Same reasoning as connect(): a 403 means reachable-and-authenticated,
-                # so it is healthy. Only a 401 or a transport failure is not.
+                # As in connect(): a 403 still means the key authenticated.
                 if getattr(e, "status_code", None) != 403:
                     return False
             except Exception:
                 return False
         return True
-
-    # ── Accounts ──────────────────────────────────────────────────────
 
     @property
     def accounts(self) -> List[str]:
@@ -215,10 +177,9 @@ class StripeConnector(BaseConnection):
 
     def api_name(self, account: Optional[str] = None) -> str:
         """
-        The `api_name` recorded alongside this account's key, or "".
+        The `api_name` stored with this account's key, or "".
 
-        Useful for reconciling "which key is this?" against the Stripe dashboard,
-        where the key is listed under the name you gave it.
+        It should match the name the key is listed under in the Stripe dashboard.
         """
         if account is None and len(self._api_names) == 1:
             return next(iter(self._api_names.values()))
@@ -232,10 +193,8 @@ class StripeConnector(BaseConnection):
         """
         Resolve an account name to its key.
 
-        ⚠ With more than one account configured, omitting `account=` is an error
-        rather than a silent pick of the first. Reconciling the wrong entity's
-        Stripe data against a bank statement is exactly the class of mistake this
-        library exists to prevent.
+        With several accounts configured, a missing `account=` raises ValueError.
+        Picking one silently could reconcile the wrong entity's data.
         """
         if not self._keys:
             self.connect()
@@ -257,25 +216,16 @@ class StripeConnector(BaseConnection):
     @retry_stripe_operation
     def get_account(self, account: Optional[str] = None) -> Dict[str, Any]:
         """
-        Retrieve the Stripe account a key belongs to.
+        Retrieve the Stripe Account object a key belongs to.
 
-        Use this to answer "which of our accounts is this key for?" — the `id`
-        it returns is the authoritative answer, and is worth recording alongside
-        whatever name you gave the key.
-
-        Args:
-            account: Configured account name
-
-        Returns:
-            The Stripe Account object
+        Its `id` is the authoritative answer to "which of our accounts is this key
+        for?". A restricted key may lack permission for this and get a 403.
 
         Examples:
             >>> connector.get_account("c3")["id"]
             'acct_1BWFYb...'
         """
         return self._request("GET", "/account", account=account)
-
-    # ── HTTP plumbing ─────────────────────────────────────────────────
 
     def _headers(self, account: Optional[str]) -> Dict[str, str]:
         headers = {
@@ -297,7 +247,7 @@ class StripeConnector(BaseConnection):
         Make one Stripe API request.
 
         Raises:
-            AuthenticationError: 401, or 403 for a missing restricted-key scope
+            AuthenticationError: 401, or 403 for a missing restricted-key permission
             RateLimitError: 429
             ConnectionError: any other error status, or an unreachable API
         """
@@ -320,13 +270,8 @@ class StripeConnector(BaseConnection):
             err.status_code = 401
             raise err
         if resp.status_code == 403:
-            # ⚠ 401 and 403 mean opposite things here and must not be conflated.
-            # 401 = the key is bad. 403 = the key is GENUINE and authenticated, and
-            # merely lacks a permission for this resource — fixable only in the
-            # Stripe dashboard. `status_code` is attached so connect() can tell the
-            # two apart: refusing to connect over a missing scope would make this
-            # connector unusable with exactly the least-privilege keys it
-            # recommends.
+            # The key is good but lacks a permission. connect() reads `status_code`
+            # to tell this from a 401.
             err = AuthenticationError(
                 f"Stripe refused {method} {path} for account "
                 f"{account or DEFAULT_ACCOUNT!r} (403). A restricted key needs a "
@@ -362,21 +307,16 @@ class StripeConnector(BaseConnection):
         limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Walk a Stripe list endpoint to completion.
+        Collect every page of a Stripe list endpoint, newest record first.
 
-        Stripe paginates by cursor: ``starting_after`` the last id seen, with
-        ``has_more`` telling you whether to continue. ⚠ It is **not** page
-        numbers, and it is not safe to stop early on a short page — only
-        ``has_more`` is authoritative.
+        Pages follow a cursor (``starting_after`` the last id seen). Only
+        ``has_more`` says whether to continue; a short page does not mean the end.
 
         Args:
             path: API path, e.g. "/charges"
             account: Configured account name
             params: Filters to pass through
-            limit: Stop after roughly this many records (None = all)
-
-        Returns:
-            Every matching record, oldest-to-newest as Stripe returns them
+            limit: Return at most this many records (None = all)
         """
         out: List[Dict[str, Any]] = []
         page_params = dict(params or {})
@@ -405,8 +345,6 @@ class StripeConnector(BaseConnection):
             params["created[lte]"] = _to_unix(end, end_of_day=True)
         return params
 
-    # ── Reconciliation reads ──────────────────────────────────────────
-
     def list_balance_transactions(
         self,
         start: Optional[TimeLike] = None,
@@ -418,13 +356,10 @@ class StripeConnector(BaseConnection):
         limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Balance transactions — **the closest thing to Stripe's reconciliation report.**
+        Balance transactions: **the endpoint to reconcile against a bank statement.**
 
-        This is the endpoint to reconcile against a bank statement. Each record
-        carries ``amount``, ``fee``, ``net`` and ``fee_details``, so it answers
-        what Stripe kept as well as what the donor gave. Charges alone cannot:
-        they have no fee, and they miss payouts, platform fees and adjustments
-        entirely.
+        Each record carries ``amount``, ``fee``, ``net`` and ``fee_details``. Charges
+        have no fee, and they leave out payouts, platform fees and adjustments.
 
         Args:
             start: Earliest `created` (inclusive)
@@ -432,15 +367,16 @@ class StripeConnector(BaseConnection):
             account: Configured account name
             types: Restrict to Stripe types, e.g. ``("charge", "refund",
                 "payout", "stripe_fee", "adjustment")``. Stripe filters on one
-                type per request, so several are fetched and merged here.
-            payout: Only transactions paid out in this payout id — the direct way
-                to itemise a single bank deposit
-            expand_source: Expand the underlying charge/refund object. Costs
-                nothing extra in requests and is how you reach a donor email.
-            limit: Stop after roughly this many records
+                type per request, so this makes one pass per type and merges them.
+            payout: Only transactions in this payout id. This itemises a single
+                bank deposit.
+            expand_source: Include the underlying charge/refund object, which is how
+                you reach a donor email. Needs no extra requests.
+            limit: Return at most this many records
 
         Returns:
-            Balance transaction objects
+            Balance transaction objects: newest first, or **oldest first when
+            ``types`` is given**
 
         Examples:
             >>> # everything that settled in one bank deposit
@@ -476,23 +412,20 @@ class StripeConnector(BaseConnection):
         limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Charges in a window — the donation side, for "did this reach the CRM?".
+        Charges in a window: the donation side, for "did this reach the CRM?".
 
-        ⚠ Carries **no fee**. Pair with :meth:`list_balance_transactions` for
-        anything that has to tie to a bank figure.
+        ⚠ Carries **no fee**. Use :meth:`list_balance_transactions` for anything that
+        has to match a bank figure.
 
-        ⚠ Includes **failed and uncaptured** charges. Filter on
-        ``c["paid"] and c["status"] == "succeeded"`` before treating one as a
-        donation, or a declined card becomes a missing gift.
+        ⚠ Includes **failed and uncaptured** charges. Keep only those with
+        ``c["paid"] and c["status"] == "succeeded"`` before calling one a donation,
+        or a declined card looks like a missing gift.
 
         Args:
             start: Earliest `created` (inclusive)
-            end: Latest `created` (inclusive)
+            end: Latest `created` (inclusive; a bare `date` covers the whole day)
             account: Configured account name
-            limit: Stop after roughly this many records
-
-        Returns:
-            Charge objects
+            limit: Return at most this many records
         """
         return self._paginate("/charges", account, self._window(start, end, {}), limit)
 
@@ -506,14 +439,7 @@ class StripeConnector(BaseConnection):
         """
         Refunds in a window. Each carries ``charge``, the id being refunded.
 
-        Args:
-            start: Earliest `created` (inclusive)
-            end: Latest `created` (inclusive)
-            account: Configured account name
-            limit: Stop after roughly this many records
-
-        Returns:
-            Refund objects
+        Arguments are the same as for :meth:`list_charges`.
         """
         return self._paginate("/refunds", account, self._window(start, end, {}), limit)
 
@@ -527,19 +453,11 @@ class StripeConnector(BaseConnection):
         """
         Disputes (chargebacks) in a window.
 
-        ⚠ **A dispute's `amount` is the donation clawed back; the fee is
-        separate.** Stripe's dispute fee is a cost of doing business, not part of
-        the gift, and netting the two tells you to reverse the wrong amount in a
-        CRM. Read the fee from the matching balance transaction.
+        ⚠ **A dispute's `amount` is the donation clawed back; Stripe's dispute fee is
+        separate.** Reverse only `amount` in the CRM. The fee is on the matching
+        balance transaction.
 
-        Args:
-            start: Earliest `created` (inclusive)
-            end: Latest `created` (inclusive)
-            account: Configured account name
-            limit: Stop after roughly this many records
-
-        Returns:
-            Dispute objects
+        Arguments are the same as for :meth:`list_charges`.
         """
         return self._paginate("/disputes", account, self._window(start, end, {}), limit)
 
@@ -551,24 +469,17 @@ class StripeConnector(BaseConnection):
         limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Payouts — money Stripe moved to the bank.
+        Payouts: money Stripe moved to the bank.
 
-        ⚠ **A payout is the amount that actually reached the bank, and charges do
-        not sum to it.** Fees, refunds and any balance carried over from before
-        the window land in the payout and not in the charges. When a bank line has
-        to be explained, start here, then use
-        ``list_balance_transactions(payout=<id>)`` to itemise it.
+        ⚠ **Charges do not sum to a payout.** Fees, refunds and any balance carried
+        over from before the window are in the payout and not in the charges. To
+        explain a bank line, find its payout here, then itemise it with
+        ``list_balance_transactions(payout=<id>)``.
 
-        ⚠ `created` is when Stripe *initiated* the payout; ``arrival_date`` is
-        when the bank gets it. Match a bank statement on `arrival_date`.
+        ⚠ `created`, which the window filters on, is when Stripe *initiated* the
+        payout. ``arrival_date`` is when the bank gets it: match bank statements on
+        that.
 
-        Args:
-            start: Earliest `created` (inclusive)
-            end: Latest `created` (inclusive)
-            account: Configured account name
-            limit: Stop after roughly this many records
-
-        Returns:
-            Payout objects
+        Arguments are the same as for :meth:`list_charges`.
         """
         return self._paginate("/payouts", account, self._window(start, end, {}), limit)

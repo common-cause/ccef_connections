@@ -13,22 +13,18 @@ serves several hosts::
     ROI_SFTP_HOST_FINGERPRINT       SHA256:xxxx  or  aa:bb:cc:... (MD5 hex)
     ROI_SFTP_PRIVATE_KEY_PASSWORD   the PEM private key
     ROI_SFTP_KEY_PASSPHRASE_PASSWORD   passphrase, if the key has one (optional)
-    ROI_SFTP_PASSWORD_PASSWORD      password, if using password auth (optional)
+    ROI_SFTP_PASSWORD_PASSWORD      password, if there is no private key (optional)
 
-Credentials follow the ``{CREDENTIAL_NAME}_PASSWORD`` convention, so the private
-key lives in ``ROI_SFTP_PRIVATE_KEY_PASSWORD``. PEM text may use real newlines or
-``\\n`` escapes; both are accepted.
+PEM text may use real newlines or ``\\n`` escapes.
 
-**Host-key verification is mandatory by default.** A delivery target that starts
-answering with a different host key is the one case where failing loudly matters
-more than the job completing, so an unknown key raises rather than being trusted
-on first use. Set ``verify_host_key=False`` only for throwaway exploration.
+**Host-key verification is mandatory by default.** An unknown or changed host key
+raises; it is never trusted on first use. Set ``verify_host_key=False`` only for
+throwaway exploration.
 
-**Uploads are atomic by default.** The file is written under a staging name and
-renamed into place once the bytes have landed, because a watcher that consumes
-files as they appear will otherwise happily read a half-written one. The staging
-name is dot-prefixed so it does not match a job's filename pattern while in
-flight.
+**Uploads use a staging name by default**, and are renamed into place once
+complete, so a watcher that consumes files as they appear never reads a
+half-written one. The staging name is dot-prefixed so that it does not match the
+watcher's filename pattern.
 """
 
 import base64
@@ -57,14 +53,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_PORT = 22
 DEFAULT_PREFIX = "ROI_SFTP"
 
-# Key exchanges on 256-bit elliptic curves (X25519, P-256). NSA's 2026-12 PQC
-# advisory is read as "get off 256-bit ECC" by an attack AI labs disclosed;
-# traffic keyed with these may be decryptable later by anyone who recorded it.
-# They go to the BACK of our list, not off it: SSH uses the first method on the
-# CLIENT's list that the server also offers (RFC 4253 s7.1), so a server that
-# offers P-384 or 4096-bit DH now gets that, and a server offering only these
-# still connects exactly as before. ROI's Cerberus server offers nistp256/384/
-# 521 + DH-GEX and was negotiating nistp256 (measured 2026-12-03).
+# Key exchanges on 256-bit elliptic curves (X25519, P-256), which may not protect
+# recorded traffic from later decryption. They go to the BACK of our list, not
+# off it: SSH uses the first method on the CLIENT's list that the server also
+# offers, so a server with only these still connects.
 # See claude-projects docs/pq_transition_plan_2026-12.md.
 LAST_RESORT_KEX = (
     "curve25519-sha256",
@@ -75,12 +67,11 @@ LAST_RESORT_KEX = (
 
 def prefer_strong_kex(transport: Any) -> Any:
     """
-    Reorder a paramiko Transport's key-exchange preference so 256-bit-curve
-    methods are tried last. Call before ``transport.connect()``/``start_client()``.
+    Make a paramiko Transport try 256-bit-curve key exchanges last.
 
-    Never removes a method, so it cannot turn a working connection into a
-    failing one. Returns the transport for chaining (e.g. as the body of an
-    ``SSHClient.connect(transport_factory=...)``).
+    Call before ``transport.connect()``/``start_client()``. It never removes a
+    method, so it cannot break a working connection. Returns the transport, e.g.
+    for use in ``SSHClient.connect(transport_factory=...)``.
     """
     options = transport.get_security_options()
     current = list(options.kex)
@@ -141,6 +132,9 @@ class SFTPConnector(BaseConnection):
             username: Username, overriding ``{prefix}_USERNAME``
             verify_host_key: Require the server's key to match
                 ``{prefix}_HOST_FINGERPRINT``. Leave on for anything scheduled
+
+        Raises:
+            ConfigurationError: If the port is not a number
         """
         super().__init__()
         self._prefix = prefix
@@ -172,10 +166,7 @@ class SFTPConnector(BaseConnection):
 
     def _load_private_key(self) -> Optional[Any]:
         """
-        Build a paramiko key object from the configured PEM, if there is one.
-
-        Returns:
-            A paramiko PKey, or None when no private key is configured
+        Build a paramiko key from the configured PEM, or None if there is none.
 
         Raises:
             CredentialError: If the PEM is present but unreadable by any key type
@@ -194,10 +185,8 @@ class SFTPConnector(BaseConnection):
             f"{self._prefix}_KEY_PASSPHRASE", required=False
         )
 
-        # Key type is not recorded anywhere, so try each; PEM headers differ but
-        # paramiko's per-class parsing is the reliable discriminator. Resolved by
-        # name because the available classes vary by version -- paramiko 4 dropped
-        # DSSKey, so naming it directly is an AttributeError on a current install.
+        # The key type is not recorded, so try each class. Looked up by name
+        # because the available classes vary: paramiko 4 dropped DSSKey.
         errors = []
         key_classes = [
             getattr(paramiko, name)
@@ -257,9 +246,10 @@ class SFTPConnector(BaseConnection):
 
     def connect(self) -> None:
         """
-        Open the SFTP session.
+        Open the SFTP session. A private key is used in preference to a password.
 
         Raises:
+            ImportError: If paramiko is missing (install the ``sftp`` extra)
             ConfigurationError: If host or username is missing
             CredentialError: If no usable credential is configured
             AuthenticationError: If the host key or the credentials are rejected
@@ -304,8 +294,8 @@ class SFTPConnector(BaseConnection):
             if self._verify_host_key:
                 self._verify_host(transport.get_remote_server_key())
 
-            # Auth is a separate step from connect() so the host key can be
-            # checked before any credential is put on the wire.
+            # Auth is separate from connect() so the host key is checked before
+            # any credential is sent.
             if key:
                 transport.auth_publickey(self._username, key)
             else:
@@ -338,7 +328,7 @@ class SFTPConnector(BaseConnection):
 
     def health_check(self) -> bool:
         """
-        Check the session is usable by listing the working directory.
+        Check that the session is usable by listing the working directory.
 
         Returns:
             True if the session answers, False otherwise
@@ -352,7 +342,7 @@ class SFTPConnector(BaseConnection):
             return False
 
     def _require_session(self) -> Any:
-        """The live SFTP client, connecting first if needed."""
+        """Return the live SFTP client, connecting first if needed."""
         if self._sftp is None or not self._is_connected:
             self.connect()
         return self._sftp
@@ -361,13 +351,10 @@ class SFTPConnector(BaseConnection):
 
     def list_dir(self, path: str = ".") -> List[RemoteFile]:
         """
-        List a remote directory.
+        List a remote directory, subdirectories included.
 
         Args:
             path: Remote directory (default: the login directory)
-
-        Returns:
-            Entries, directories included
 
         Raises:
             ConnectionError: If the listing fails
@@ -390,13 +377,9 @@ class SFTPConnector(BaseConnection):
 
     def exists(self, path: str) -> bool:
         """
-        Check whether a remote path exists.
+        Return True if a remote path exists.
 
-        Args:
-            path: Remote path
-
-        Returns:
-            True if it exists
+        Any I/O error from the server, such as permission denied, also gives False.
         """
         sftp = self._require_session()
         try:
@@ -413,7 +396,11 @@ class SFTPConnector(BaseConnection):
         overwrite: bool = False,
     ) -> RemoteFile:
         """
-        Upload a local file.
+        Upload a local file and check its size on the server.
+
+        ⚠ With ``atomic`` and ``overwrite`` together, the existing remote file is
+        deleted just before the rename. If the rename then fails, both the old file
+        and the upload are gone from the server.
 
         Args:
             local_path: Path to the local file
@@ -500,11 +487,7 @@ class SFTPConnector(BaseConnection):
 
     def get(self, remote_path: str, local_path: str) -> str:
         """
-        Download a remote file.
-
-        Args:
-            remote_path: Remote source path
-            local_path: Local destination path
+        Download a remote file, creating the local directory if needed.
 
         Returns:
             The local path written
@@ -525,9 +508,6 @@ class SFTPConnector(BaseConnection):
     def remove(self, remote_path: str) -> None:
         """
         Delete a remote file.
-
-        Args:
-            remote_path: Remote path to delete
 
         Raises:
             WriteError: If the delete fails

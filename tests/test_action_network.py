@@ -188,9 +188,8 @@ class TestRequest:
 
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_empty_200_returns_none(self, mock_req, connected):
-        """AN's helper endpoints answer success with an empty 200, not a 204.
-        Decoding that body would raise a vendor JSONDecodeError outside the
-        documented contract — and a caller retrying it would double-send."""
+        """AN's helper endpoints answer success with an empty 200. Decoding it would raise, and a
+        caller retrying that would send twice."""
         mock_req.return_value = _make_response(200, content=b"")
         assert connected._request("POST", "/messages/m1/send") is None
 
@@ -955,9 +954,7 @@ class TestMessages:
 
     @patch("ccef_connections.connectors.action_network.requests.request")
     def test_create_message_empty_targets_raises(self, mock_req, connected):
-        """An empty target list must never reach AN: omitting `targets`
-        makes AN send to the full list, so [] silently becoming a full-list
-        blast is the failure mode this guards."""
+        """Without `targets` AN sends to the full list, so an empty list must never reach it."""
         with pytest.raises(ValueError, match="send to everyone"):
             connected.create_message(subject="Hello", targets=[])
         mock_req.assert_not_called()

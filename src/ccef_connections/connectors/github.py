@@ -1,15 +1,12 @@
 """
 GitHub connector for CCEF connections library.
 
-Provides file-write access to a GitHub repository via the REST contents API,
-suitable for "data sync -> JSON file -> GitHub Pages" patterns where a
-scheduled job needs to commit a single file to a repo (e.g. the daily
-dynamic-action-map Sheet sync).
+Commits files to a GitHub repository over the REST API, for jobs that sync data
+to a JSON file and publish it with GitHub Pages.
 
-Uses Personal Access Token authentication via the {NAME}_PASSWORD env var
-convention. The token should be a fine-grained PAT scoped to a single repo
-with Contents: Read & Write — that way a leaked token has the smallest
-possible blast radius.
+Uses a Personal Access Token from the {NAME}_PASSWORD env var. Make it a
+fine-grained PAT scoped to a single repo with Contents: Read & Write, so a leaked
+token can do the least damage.
 """
 
 import base64
@@ -37,31 +34,20 @@ class GitHubConnector(BaseConnection):
     """
     GitHub connector for committing files to a repository.
 
-    Designed for the common "data -> JSON file -> GitHub Pages" pattern:
-    a scheduled job reads from some source of truth, builds a small file,
-    and PUTs it into a repo where Pages picks it up automatically. The
-    `put_file_if_changed` method is the headline call site — it fetches
-    the existing file, compares bytes, and only commits if there's a real
-    change, making the job idempotent and safe to run on every tick.
+    Most jobs need only `put_file_if_changed`, which commits a file only when its
+    contents differ and so is safe to run on every tick.
 
-    Credentials are stored as a PAT in the {credential_name}_PASSWORD env
-    var. The default credential name is GITHUB_PAT, but per-repo PATs are
-    strongly recommended (one credential per script). Pass a custom
-    `credential_name` to the constructor to point at a different one:
+    The PAT is read from {credential_name}_PASSWORD. The default name is
+    GITHUB_PAT, but a separate PAT per repo is strongly recommended:
 
-        # Default credential (GITHUB_PAT_PASSWORD)
-        >>> with GitHubConnector() as gh:
+        # The env var is DYNAMIC_ACTION_MAP_GITHUB_PAT_PASSWORD.
+        >>> with GitHubConnector(credential_name="DYNAMIC_ACTION_MAP_GITHUB_PAT") as gh:
         ...     gh.put_file_if_changed(
         ...         repo="myorg/myrepo",
         ...         path="data/states.json",
         ...         content_bytes=b"...",
         ...         message="Daily sync",
         ...     )
-
-        # Per-repo PAT (recommended for multi-repo Civis environments).
-        # The env var is DYNAMIC_ACTION_MAP_GITHUB_PAT_PASSWORD.
-        >>> with GitHubConnector(credential_name="DYNAMIC_ACTION_MAP_GITHUB_PAT") as gh:
-        ...     gh.put_file_if_changed(...)
     """
 
     def __init__(self, credential_name: str = "GITHUB_PAT") -> None:
@@ -69,11 +55,8 @@ class GitHubConnector(BaseConnection):
         Initialize the GitHub connector.
 
         Args:
-            credential_name: Credential name to read the PAT from. The env
-                var read is {credential_name}_PASSWORD. Default: GITHUB_PAT
-                (reads GITHUB_PAT_PASSWORD). Use a project-specific name
-                when running multiple GitHub-writing scripts in the same
-                environment so each script holds a scope-minimized token.
+            credential_name: Credential to read the PAT from. The env var is
+                {credential_name}_PASSWORD. Default: GITHUB_PAT.
         """
         super().__init__()
         self._credential_name = credential_name
@@ -140,7 +123,7 @@ class GitHubConnector(BaseConnection):
         json_body: Optional[Dict[str, Any]] = None,
     ) -> Optional[Any]:
         """
-        Central HTTP method with auth headers and standard error mapping.
+        Send one API request, with auth headers and standard error mapping.
 
         Returns parsed JSON, or None for 204/404.
 
@@ -166,9 +149,8 @@ class GitHubConnector(BaseConnection):
         except requests.RequestException as e:
             raise ConnectionError(f"GitHub API request failed: {e}") from e
 
-        # Rate limiting: 429 always, plus 403 when the remaining quota is 0.
-        # GitHub returns 403 for both secondary rate limits and scope failures,
-        # so the header check is what disambiguates.
+        # GitHub uses 403 for rate limits as well as scope failures; a remaining
+        # quota of 0 marks the rate limit.
         if resp.status_code == 429 or (
             resp.status_code == 403
             and resp.headers.get("x-ratelimit-remaining") == "0"
@@ -218,12 +200,12 @@ class GitHubConnector(BaseConnection):
             ref: Branch, tag, or commit SHA. Default 'main'.
 
         Returns:
-            Dict with 'content_bytes' (bytes) and 'sha' (str) for the file,
-            or None if the file does not exist on `ref`.
+            Dict with 'content_bytes' (bytes) and 'sha' (str) for the file, or
+            None on any 404: the file, `ref` or repo was not found.
 
         Raises:
-            WriteError: If `path` resolves to a directory rather than a file
-            AuthenticationError: If the PAT lacks read access
+            WriteError: If `path` is a directory rather than a file
+            AuthenticationError: If GitHub refuses the PAT
             ConnectionError: For other API failures
         """
         result = self._request(
@@ -256,9 +238,8 @@ class GitHubConnector(BaseConnection):
         """
         Create or update a file in a repository.
 
-        For updates, `sha` must be the file's current SHA on `branch`. For
-        new files, omit it. The simpler `put_file_if_changed` handles this
-        SHA lookup for you and is preferred for idempotent sync jobs.
+        `put_file_if_changed` looks up the SHA for you and is preferred for sync
+        jobs.
 
         Args:
             repo: Repository in 'owner/name' form.
@@ -266,14 +247,15 @@ class GitHubConnector(BaseConnection):
             content_bytes: File contents as bytes.
             message: Commit message.
             branch: Branch to commit to. Default 'main'.
-            sha: Current SHA of the file (required for updates).
+            sha: The file's current SHA on `branch`. Required for updates; omit
+                for new files.
 
         Returns:
             The new commit SHA.
 
         Raises:
             WriteError: If the API rejects the write (e.g. SHA mismatch,
-                branch protection)
+                branch protection) or answers 404
             AuthenticationError: If the PAT lacks write access
             ConnectionError: For other API failures
         """
@@ -290,8 +272,7 @@ class GitHubConnector(BaseConnection):
                 "PUT", f"/repos/{repo}/contents/{path}", json_body=body
             )
         except ConnectionError as e:
-            # 409 (SHA conflict) and 422 (validation) are write-specific
-            # failures — surface them as WriteError for clearer call sites.
+            # Surface 409 (SHA conflict) and 422 (validation) as WriteError.
             msg = str(e)
             if "409" in msg or "422" in msg:
                 raise WriteError(
@@ -316,11 +297,7 @@ class GitHubConnector(BaseConnection):
         branch: str = "main",
     ) -> Optional[str]:
         """
-        Create or update a file, but skip if its contents are already identical.
-
-        Fetches the file first, compares bytes, and only PUTs if there's a
-        real change. Idempotent — safe to call on every scheduled run; no-op
-        days produce no commits.
+        Create or update a file, but skip the commit if its contents are identical.
 
         Args:
             repo: Repository in 'owner/name' form.
@@ -330,8 +307,10 @@ class GitHubConnector(BaseConnection):
             branch: Branch to commit to. Default 'main'.
 
         Returns:
-            The new commit SHA if a write happened, or None if the file was
-            already up-to-date.
+            The new commit SHA, or None if the file was already up to date.
+
+        Raises:
+            WriteError, AuthenticationError, ConnectionError: As for `put_file`.
         """
         existing = self.get_file(repo, path, ref=branch)
         if existing is not None and existing["content_bytes"] == content_bytes:
@@ -355,16 +334,14 @@ class GitHubConnector(BaseConnection):
         """
         Make `branch` a single parentless commit holding exactly `files`.
 
-        This is for a generated site (e.g. a GitHub Pages branch) that should
-        carry no history. Each call builds a fresh tree with no base and a
-        commit with no parents, then force-moves the branch to it, creating
-        the branch if it doesn't exist. Files that aren't in `files` are gone
-        afterwards, and so is every earlier commit on the branch. Use it when
-        something removed from the site must not stay in public history.
-        `put_file` is the per-file, history-keeping alternative.
+        ⚠ This force-moves the branch. Files not in `files` and every earlier commit
+        on the branch are gone afterwards, so never point it at a branch whose
+        history matters. It is for a generated site (e.g. a GitHub Pages branch)
+        where removed content must not stay in public history. `put_file` keeps
+        history.
 
-        A fine-grained PAT with Contents: Read & Write on the one repo is
-        enough. Never point this at a branch whose history matters.
+        Creates the branch if it doesn't exist. A fine-grained PAT with Contents:
+        Read & Write on the repo is enough.
 
         Args:
             repo: Repository in 'owner/name' form.
@@ -444,11 +421,10 @@ class GitHubConnector(BaseConnection):
 
 def _parse_retry_after(headers: Dict[str, str]) -> int:
     """
-    Extract a retry-after duration in seconds from a GitHub rate-limit response.
+    Return how many seconds a GitHub rate-limit response asks us to wait.
 
-    Prefers the Retry-After header (seconds), falls back to computing the
-    delta to x-ratelimit-reset (a Unix timestamp). Defaults to 60s if
-    neither is parseable.
+    Uses the Retry-After header (seconds), then x-ratelimit-reset (a Unix
+    timestamp), then 60s.
     """
     retry_after = headers.get("Retry-After")
     if retry_after:

@@ -1,13 +1,11 @@
 """
-Action Network connector for CCEF connections library.
+Action Network connector: read/write access to the Action Network API v2.
 
-This module provides full read/write access to the Action Network API v2,
-covering People, Tags, Taggings, Events, Attendances, Petitions, Signatures,
-Forms, Submissions, Fundraising Pages, Donations, Lists, Messages (including
-the send/schedule helpers), Wrappers, Custom Fields, and Event Campaigns.
+Covers People, Tags, Taggings, Events, Attendances, Petitions, Signatures, Forms,
+Submissions, Fundraising Pages, Donations, Lists, Messages (including send and
+schedule), Wrappers, Custom Fields and Event Campaigns.
 
-Uses a static API key in the OSDI-API-Token header.  Resources follow the
-OSDI/HAL+JSON format with pagination via ``_links.next.href``.
+Resources are OSDI/HAL+JSON dicts, paginated through ``_links.next.href``.
 """
 
 import logging
@@ -30,25 +28,15 @@ logger = logging.getLogger(__name__)
 
 ACTION_NETWORK_API_BASE = "https://actionnetwork.org/api/v2"
 
-# Transient gateway errors, retried for replay-safe methods ONLY (0.24.0).
+# Transient gateway errors, retried by _request() for GET, PUT and DELETE only.
 #
-# WHY THIS EXISTS: roi-an-sync's nightly job failed on 2026-10-15 because one
-# custom-field PUT out of ~460 that night drew a Cloudflare "502: Bad gateway"
-# page from actionnetwork.org. Nothing was wrong with the request; the edge
-# simply could not reach AN's origin for a moment.
+# The retry is per HTTP request, not per decorated method, so a multi-step method
+# never replays a step that already succeeded. Every PUT here sets fields on an
+# existing resource and converges on replay, and repeating a DELETE removes nothing
+# more. POST is excluded: replaying one can duplicate a signup or an email send.
 #
-# WHY IT IS SAFE HERE: the retry happens per HTTP request inside _request(),
-# not per decorated method, so a multi-step method never replays a step that
-# already succeeded. And it is limited to GET, PUT and DELETE. Every PUT in
-# this connector sets fields on an existing resource (people, events, forms,
-# messages, wrappers, metadata...) and converges on replay; DELETE of a
-# tagging that is already gone is a no-op. POST is excluded: create_person,
-# add_tagging, create_attendance, the message send/schedule helpers and the
-# rest can duplicate a person, signup or email if replayed, so a 5xx on a
-# POST still surfaces immediately, per the module policy in core/retry.py.
-#
-# 500 and 501 are deliberately absent: a 500 means AN's own code failed on
-# this request and may fail the same way again; a 501 is a permanent answer.
+# 500 and 501 are left out: a 500 means AN's own code failed on this request and
+# may fail the same way again, and a 501 is a permanent answer.
 _TRANSIENT_GATEWAY_STATUSES = frozenset({502, 503, 504})
 _REPLAY_SAFE_METHODS = frozenset({"GET", "PUT", "DELETE"})
 _GATEWAY_RETRY_DELAYS = (2.0, 5.0)  # seconds before attempts 2 and 3
@@ -65,8 +53,8 @@ def _utc_timestamp(value: Union[str, datetime]) -> str:
     Render a moment as the ``YYYY-MM-DDTHH:MM:SSZ`` Action Network expects.
 
     Raises:
-        ValueError: If ``value`` has no time zone, or is not a timestamp. AN
-            reads a bare time as UTC, so a local one would be hours off.
+        ValueError: If ``value`` has no time zone, or is not a timestamp. AN reads
+            a bare time as UTC, so a local one would be hours off.
     """
     if isinstance(value, datetime):
         moment = value
@@ -102,14 +90,17 @@ def _parse_retry_after(value: Any) -> int:
 
 class ActionNetworkConnector(BaseConnection):
     """
-    Action Network connector for activist CRM operations.
+    Action Network connector.
 
-    Provides full CRUD access to Action Network resources using the
-    OSDI/HAL+JSON API v2 with a static API key.
+    List methods return every page combined. ``**kwargs`` and ``fields`` are sent as
+    given, as fields of the resource.
+
+    All methods raise AuthenticationError on a 401, ConnectionError on any other API
+    error status, including 404, and RateLimitError if still throttled after 5
+    attempts.
 
     Examples:
         >>> connector = ActionNetworkConnector()
-        >>> connector.connect()
         >>> people = connector.list_people()
         >>> connector.create_person(
         ...     email="activist@example.com",
@@ -121,14 +112,12 @@ class ActionNetworkConnector(BaseConnection):
 
     def __init__(self, credential_name: str = "ACTION_NETWORK_API_KEY") -> None:
         """
-        Initialize the Action Network connector.
+        Choose the API key to use.
 
         Args:
-            credential_name: Which API key to use, without the ``_PASSWORD``
-                suffix. An AN key reaches only the group it was generated
-                for, so a second group (e.g. a C3 group beside the C4 one)
-                needs its own credential, e.g. ``ACTION_NETWORK_C3_API_KEY``.
-                Defaults to the original single key.
+            credential_name: Credential name without the ``_PASSWORD`` suffix. An AN
+                key reaches only the group it was generated for, so each further
+                group needs its own, e.g. ``ACTION_NETWORK_C3_API_KEY``.
         """
         super().__init__()
         self.credential_name = credential_name
@@ -136,7 +125,8 @@ class ActionNetworkConnector(BaseConnection):
 
     def connect(self) -> None:
         """
-        Establish connection to Action Network by validating the API key.
+        Load the API key. It is not checked against Action Network; use
+        :meth:`health_check` for that. API methods call this themselves if needed.
 
         Raises:
             CredentialError: If the API key is missing
@@ -147,10 +137,7 @@ class ActionNetworkConnector(BaseConnection):
             self._is_connected = True
             logger.info("Successfully connected to Action Network")
         except CredentialError:
-            # Re-raised as-is: a missing credential is not a connection
-            # failure, and the two are sibling classes so wrapping meant
-            # `except CredentialError` could never fire. Matches the docstring
-            # above and SheetsConnector/BigQueryConnector/etc.
+            # Not wrapped in ConnectionError, so callers can catch CredentialError.
             logger.error("Failed to connect to Action Network: credentials missing")
             raise
         except Exception as e:
@@ -160,18 +147,13 @@ class ActionNetworkConnector(BaseConnection):
             ) from e
 
     def disconnect(self) -> None:
-        """Clear the Action Network connection."""
+        """Forget the API key."""
         self._api_key = None
         self._is_connected = False
         logger.debug("Disconnected from Action Network")
 
     def health_check(self) -> bool:
-        """
-        Check connection health by hitting the API Entry Point.
-
-        Returns:
-            True if connected and API responds, False otherwise
-        """
+        """Return True if connected and the API entry point answers, False otherwise."""
         if not self._is_connected or not self._api_key:
             return False
         try:
@@ -197,7 +179,7 @@ class ActionNetworkConnector(BaseConnection):
         json_body: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Central HTTP method with error handling.
+        Send a request and map errors to our exceptions.
 
         Args:
             method: HTTP method (GET, POST, PUT, DELETE)
@@ -206,13 +188,13 @@ class ActionNetworkConnector(BaseConnection):
             json_body: JSON request body
 
         Returns:
-            Parsed JSON response, or None for 204 No Content
+            Parsed JSON response, or None when the body is empty
 
         Raises:
             AuthenticationError: On 401 responses
             RateLimitError: On 429 responses
-            ConnectionError: On other HTTP errors or network failures. A
-                502/503/504 on GET, PUT or DELETE is retried twice first
+            ConnectionError: On other HTTP errors, network failures or a non-JSON
+                answer. A 502/503/504 on GET, PUT or DELETE is retried twice first
                 (see _TRANSIENT_GATEWAY_STATUSES); on POST it is not.
         """
         if not self._is_connected and not self._api_key:
@@ -265,10 +247,8 @@ class ActionNetworkConnector(BaseConnection):
                 f"Action Network API error {resp.status_code}: {resp.text}"
             )
 
-        # AN's helper endpoints (/send, /schedule) answer a success with an
-        # empty 200, not a 204. Decoding that body raises a vendor
-        # JSONDecodeError straight past the contract documented above, and a
-        # caller that retries the resulting error double-sends.
+        # AN's /send and /schedule answer a success with an empty 200, not a 204.
+        # Raising on that would make a caller retry and send the email twice.
         if resp.status_code == 204 or not resp.content:
             return None
 
@@ -287,15 +267,12 @@ class ActionNetworkConnector(BaseConnection):
         params: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Follow ``_links.next.href`` across pages and collect resources.
+        Follow ``_links.next.href`` across pages and return all resources.
 
         Args:
             path: Initial API path
             resource_key: Key inside ``_embedded`` (e.g. 'osdi:people')
             params: Query parameters for the first request
-
-        Returns:
-            Combined list of all resources across pages
         """
         results: List[Dict[str, Any]] = []
         current_path = path
@@ -327,27 +304,18 @@ class ActionNetworkConnector(BaseConnection):
     @retry_action_network_operation
     def list_people(self, **filters: Any) -> List[Dict[str, Any]]:
         """
-        List all people, paginated.
+        List people.
 
         Args:
-            **filters: Query parameters (e.g. filter, page)
-
-        Returns:
-            List of person resources
+            **filters: Query parameters. ``filter`` takes an OData expression, e.g.
+                ``filter="phone_number eq '13125550123'"``; ``page`` sets the first
+                page to fetch.
         """
         return self._paginate("/people", "osdi:people", params=filters or None)
 
     @retry_action_network_operation
     def get_person(self, person_id: str) -> Dict[str, Any]:
-        """
-        Get a single person by ID.
-
-        Args:
-            person_id: Action Network person UUID
-
-        Returns:
-            Person resource dict
-        """
+        """Get a single person by UUID."""
         result = self._request("GET", f"/people/{person_id}")
         return result or {}
 
@@ -361,20 +329,19 @@ class ActionNetworkConnector(BaseConnection):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """
-        Create (or update) a person via the Person Signup Helper.
+        Create a person, or update the one who already has this email address.
 
-        Uses ``POST /people`` which deduplicates by email address.
-        Supports inline tagging via ``add_tags``.
+        Uses AN's Person Signup Helper (``POST /people``).
 
         Args:
-            email: Email address (used for dedup)
+            email: Email address, which AN matches on
             given_name: First name
             family_name: Last name
-            tags: List of tag names to apply
+            tags: Names of tags to apply
             **kwargs: Additional person fields
 
         Returns:
-            Created/updated person resource
+            Created or updated person resource
         """
         person: Dict[str, Any] = {
             "email_addresses": [{"address": email}],
@@ -397,14 +364,10 @@ class ActionNetworkConnector(BaseConnection):
         self, person_id: str, fields: Dict[str, Any]
     ) -> Dict[str, Any]:
         """
-        Update a person.
+        Update a person and return the updated resource.
 
-        Args:
-            person_id: Action Network person UUID
-            fields: Fields to update
-
-        Returns:
-            Updated person resource
+        ⚠ Including a ``number`` in ``phone_numbers`` replaces the person's phone. To
+        change only the SMS status, use :meth:`set_person_phone_status`.
         """
         result = self._request("PUT", f"/people/{person_id}", json_body=fields)
         return result or {}
@@ -412,13 +375,10 @@ class ActionNetworkConnector(BaseConnection):
     @retry_action_network_operation
     def unsubscribe_person(self, person_id: str) -> Dict[str, Any]:
         """
-        Unsubscribe a person from the email list associated with this API key.
+        Unsubscribe a person from email.
 
-        Uses ``PUT /people/{id}`` to set the primary email status to
-        ``"unsubscribed"``.  In a federated/networked Action Network
-        structure, the unsubscription is **scoped to the group whose API
-        key you are using** — it does not propagate up the network or
-        affect other groups.
+        This applies only to the group whose API key is in use. It does not reach other
+        groups or networks above it.
 
         Args:
             person_id: Action Network person UUID
@@ -438,19 +398,11 @@ class ActionNetworkConnector(BaseConnection):
     @retry_action_network_operation
     def unsubscribe_person_by_email(self, email: str) -> Dict[str, Any]:
         """
-        Unsubscribe a person by email address (no UUID needed).
+        Unsubscribe a person from email by address, without needing their UUID.
 
-        Uses the Person Signup Helper (``POST /people``) which
-        deduplicates by email address.  If the person exists, their
-        email status is set to ``"unsubscribed"``.  If the person does
-        not exist, they are added in an unsubscribed state.
-
-        In a federated/networked Action Network structure, the
-        unsubscription is **scoped to the group whose API key you are
-        using**.
-
-        Args:
-            email: Email address of the person to unsubscribe
+        ⚠ If nobody has this address, a new person is created, already unsubscribed.
+        As with :meth:`unsubscribe_person`, this applies only to the group whose API key
+        is in use.
 
         Returns:
             Person resource (existing or newly created)
@@ -470,15 +422,12 @@ class ActionNetworkConnector(BaseConnection):
 
     # -- Phone / SMS ops --------------------------------------------------------
     #
-    # Live-verified facts these methods encode (tatango-sync AN live test,
-    # 2026-06-10, docs/an_live_test_plan.md):
-    # - AN stores phones as 11 digits with leading `1`, no `+`.
-    # - The `phone_number eq` filter is exact-match, ~1 s, and freshly indexed.
-    # - A phone PUT that carries `number` REPLACES the person's phone (the
-    #   array stays single-element — AN effectively holds one phone per
-    #   person). A status-only PUT is the safe write shape.
-    # - Phone and email channels are independent: a phone-status write leaves
-    #   email status untouched.
+    # AN behaviour these methods rely on, checked against the live API:
+    # - Phones are stored as 11 digits with a leading `1` and no `+`.
+    # - `phone_number eq` matches exactly, and a new number is findable quickly.
+    # - AN holds one phone per person: a PUT that carries `number` REPLACES it. A
+    #   status-only PUT is the safe write.
+    # - Changing the phone status leaves the email status alone.
 
     @retry_action_network_operation
     def find_people_by_phone(self, phone_number: str) -> List[Dict[str, Any]]:
@@ -486,8 +435,8 @@ class ActionNetworkConnector(BaseConnection):
         Find people by exact phone-number match.
 
         Args:
-            phone_number: Phone in AN's stored format — 11 digits with a
-                leading ``1``, no ``+`` (e.g. ``13125550123``)
+            phone_number: Phone as AN stores it: 11 digits with a leading ``1`` and
+                no ``+`` (e.g. ``13125550123``)
 
         Returns:
             List of matching person resources (typically 0 or 1)
@@ -503,11 +452,7 @@ class ActionNetworkConnector(BaseConnection):
         """
         Get a person's phone entry (number, status, number_type).
 
-        AN effectively holds one phone per person, so this returns the
-        first (only) ``phone_numbers`` entry.
-
-        Args:
-            person_id: Action Network person UUID
+        AN holds one phone per person, so this is the first ``phone_numbers`` entry.
 
         Returns:
             The phone entry dict, or None if the person has no phone
@@ -521,16 +466,13 @@ class ActionNetworkConnector(BaseConnection):
         self, person_id: str, status: str
     ) -> Dict[str, Any]:
         """
-        Set a person's SMS subscription status (status-only PUT).
+        Set a person's SMS subscription status.
 
-        Sends ``{"phone_numbers": [{"status": ...}]}`` with **no number** —
-        including a number in a phone PUT replaces the person's phone
-        outright (live-verified), so this method never accepts one. To
-        change a number, that destructive semantic must be chosen
-        explicitly via :meth:`update_person`.
+        Sends the status without a number, because a phone PUT that includes a number
+        replaces the person's phone. To change the number, use :meth:`update_person`.
 
-        The write is scoped to the group whose API key is in use; email
-        status is untouched (channels are independent).
+        This applies only to the group whose API key is in use, and leaves the email
+        status alone.
 
         Args:
             person_id: Action Network person UUID
@@ -550,7 +492,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_tags(self) -> List[Dict[str, Any]]:
-        """List all tags, paginated."""
+        """List all tags."""
         return self._paginate("/tags", "osdi:tags")
 
     @retry_action_network_operation
@@ -561,15 +503,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def create_tag(self, name: str) -> Dict[str, Any]:
-        """
-        Create a new tag.
-
-        Args:
-            name: Tag name
-
-        Returns:
-            Created tag resource
-        """
+        """Create a tag and return it."""
         result = self._request("POST", "/tags", json_body={"name": name})
         return result or {}
 
@@ -577,7 +511,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_taggings(self, tag_id: str) -> List[Dict[str, Any]]:
-        """List all taggings for a tag, paginated."""
+        """List all taggings for a tag."""
         return self._paginate(
             f"/tags/{tag_id}/taggings", "osdi:taggings"
         )
@@ -587,14 +521,11 @@ class ActionNetworkConnector(BaseConnection):
         self, tag_id: str, person_identifiers: List[str]
     ) -> Dict[str, Any]:
         """
-        Tag a person (create a tagging).
+        Tag a person (create a tagging) and return the tagging.
 
         Args:
             tag_id: Tag UUID
-            person_identifiers: List of person identifier URIs
-
-        Returns:
-            Created tagging resource
+            person_identifiers: Person resource URIs; at least one
         """
         body: Dict[str, Any] = {
             "_links": {
@@ -615,20 +546,14 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def delete_tagging(self, tag_id: str, tagging_id: str) -> None:
-        """
-        Remove a tagging.
-
-        Args:
-            tag_id: Tag UUID
-            tagging_id: Tagging UUID
-        """
+        """Remove a tagging."""
         self._request("DELETE", f"/tags/{tag_id}/taggings/{tagging_id}")
 
     # -- Events ---------------------------------------------------------------
 
     @retry_action_network_operation
     def list_events(self) -> List[Dict[str, Any]]:
-        """List all events, paginated."""
+        """List all events."""
         return self._paginate("/events", "osdi:events")
 
     @retry_action_network_operation
@@ -642,15 +567,12 @@ class ActionNetworkConnector(BaseConnection):
         self, title: str, start_date: Optional[str] = None, **kwargs: Any
     ) -> Dict[str, Any]:
         """
-        Create an event.
+        Create an event and return it.
 
         Args:
             title: Event title
             start_date: ISO-8601 start date/time
             **kwargs: Additional event fields
-
-        Returns:
-            Created event resource
         """
         body: Dict[str, Any] = {"title": title}
         if start_date:
@@ -663,7 +585,7 @@ class ActionNetworkConnector(BaseConnection):
     def update_event(
         self, event_id: str, fields: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Update an event."""
+        """Update an event and return it."""
         result = self._request("PUT", f"/events/{event_id}", json_body=fields)
         return result or {}
 
@@ -671,7 +593,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_attendances(self, event_id: str) -> List[Dict[str, Any]]:
-        """List attendances for an event, paginated."""
+        """List attendances for an event."""
         return self._paginate(
             f"/events/{event_id}/attendances", "osdi:attendances"
         )
@@ -691,14 +613,12 @@ class ActionNetworkConnector(BaseConnection):
         self, event_id: str, person_data: Dict[str, Any]
     ) -> Dict[str, Any]:
         """
-        Record an attendance for an event.
+        Record an attendance for an event and return it.
 
         Args:
             event_id: Event UUID
-            person_data: Person data dict (embedded person signup helper)
-
-        Returns:
-            Created attendance resource
+            person_data: Request body, sent as given: ``{"person": {...}}`` for the
+                embedded person signup helper
         """
         result = self._request(
             "POST", f"/events/{event_id}/attendances", json_body=person_data
@@ -709,7 +629,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_petitions(self) -> List[Dict[str, Any]]:
-        """List all petitions, paginated."""
+        """List all petitions."""
         return self._paginate("/petitions", "osdi:petitions")
 
     @retry_action_network_operation
@@ -720,16 +640,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def create_petition(self, title: str, **kwargs: Any) -> Dict[str, Any]:
-        """
-        Create a petition.
-
-        Args:
-            title: Petition title
-            **kwargs: Additional petition fields
-
-        Returns:
-            Created petition resource
-        """
+        """Create a petition and return it. ``**kwargs`` are additional petition fields."""
         body: Dict[str, Any] = {"title": title}
         body.update(kwargs)
         result = self._request("POST", "/petitions", json_body=body)
@@ -739,7 +650,7 @@ class ActionNetworkConnector(BaseConnection):
     def update_petition(
         self, petition_id: str, fields: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Update a petition."""
+        """Update a petition and return it."""
         result = self._request(
             "PUT", f"/petitions/{petition_id}", json_body=fields
         )
@@ -749,7 +660,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_signatures(self, petition_id: str) -> List[Dict[str, Any]]:
-        """List signatures for a petition, paginated."""
+        """List signatures for a petition."""
         return self._paginate(
             f"/petitions/{petition_id}/signatures", "osdi:signatures"
         )
@@ -769,14 +680,9 @@ class ActionNetworkConnector(BaseConnection):
         self, petition_id: str, person_data: Dict[str, Any]
     ) -> Dict[str, Any]:
         """
-        Create a signature on a petition.
+        Create a signature on a petition and return it.
 
-        Args:
-            petition_id: Petition UUID
-            person_data: Person data dict
-
-        Returns:
-            Created signature resource
+        ``person_data`` is the request body, as in :meth:`create_attendance`.
         """
         result = self._request(
             "POST",
@@ -789,7 +695,7 @@ class ActionNetworkConnector(BaseConnection):
     def update_signature(
         self, petition_id: str, signature_id: str, fields: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Update a signature."""
+        """Update a signature and return it."""
         result = self._request(
             "PUT",
             f"/petitions/{petition_id}/signatures/{signature_id}",
@@ -801,7 +707,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_forms(self) -> List[Dict[str, Any]]:
-        """List all forms, paginated."""
+        """List all forms."""
         return self._paginate("/forms", "osdi:forms")
 
     @retry_action_network_operation
@@ -812,16 +718,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def create_form(self, title: str, **kwargs: Any) -> Dict[str, Any]:
-        """
-        Create a form.
-
-        Args:
-            title: Form title
-            **kwargs: Additional form fields
-
-        Returns:
-            Created form resource
-        """
+        """Create a form and return it. ``**kwargs`` are additional form fields."""
         body: Dict[str, Any] = {"title": title}
         body.update(kwargs)
         result = self._request("POST", "/forms", json_body=body)
@@ -831,7 +728,7 @@ class ActionNetworkConnector(BaseConnection):
     def update_form(
         self, form_id: str, fields: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Update a form."""
+        """Update a form and return it."""
         result = self._request("PUT", f"/forms/{form_id}", json_body=fields)
         return result or {}
 
@@ -839,7 +736,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_submissions(self, form_id: str) -> List[Dict[str, Any]]:
-        """List submissions for a form, paginated."""
+        """List submissions for a form."""
         return self._paginate(
             f"/forms/{form_id}/submissions", "osdi:submissions"
         )
@@ -859,14 +756,9 @@ class ActionNetworkConnector(BaseConnection):
         self, form_id: str, person_data: Dict[str, Any]
     ) -> Dict[str, Any]:
         """
-        Create a submission on a form.
+        Create a submission on a form and return it.
 
-        Args:
-            form_id: Form UUID
-            person_data: Person data dict
-
-        Returns:
-            Created submission resource
+        ``person_data`` is the request body, as in :meth:`create_attendance`.
         """
         result = self._request(
             "POST", f"/forms/{form_id}/submissions", json_body=person_data
@@ -877,7 +769,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_fundraising_pages(self) -> List[Dict[str, Any]]:
-        """List all fundraising pages, paginated."""
+        """List all fundraising pages."""
         return self._paginate(
             "/fundraising_pages", "osdi:fundraising_pages"
         )
@@ -892,16 +784,7 @@ class ActionNetworkConnector(BaseConnection):
     def create_fundraising_page(
         self, title: str, **kwargs: Any
     ) -> Dict[str, Any]:
-        """
-        Create a fundraising page.
-
-        Args:
-            title: Fundraising page title
-            **kwargs: Additional fields
-
-        Returns:
-            Created fundraising page resource
-        """
+        """Create a fundraising page and return it. ``**kwargs`` are additional fields."""
         body: Dict[str, Any] = {"title": title}
         body.update(kwargs)
         result = self._request(
@@ -913,7 +796,7 @@ class ActionNetworkConnector(BaseConnection):
     def update_fundraising_page(
         self, page_id: str, fields: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Update a fundraising page."""
+        """Update a fundraising page and return it."""
         result = self._request(
             "PUT", f"/fundraising_pages/{page_id}", json_body=fields
         )
@@ -925,7 +808,7 @@ class ActionNetworkConnector(BaseConnection):
     def list_donations(
         self, fundraising_page_id: str
     ) -> List[Dict[str, Any]]:
-        """List donations for a fundraising page, paginated."""
+        """List donations for a fundraising page."""
         return self._paginate(
             f"/fundraising_pages/{fundraising_page_id}/donations",
             "osdi:donations",
@@ -947,14 +830,9 @@ class ActionNetworkConnector(BaseConnection):
         self, fundraising_page_id: str, person_data: Dict[str, Any]
     ) -> Dict[str, Any]:
         """
-        Create a donation on a fundraising page.
+        Create a donation on a fundraising page and return it.
 
-        Args:
-            fundraising_page_id: Fundraising page UUID
-            person_data: Person + donation data dict
-
-        Returns:
-            Created donation resource
+        ``person_data`` is the request body: the person plus the donation fields.
         """
         result = self._request(
             "POST",
@@ -967,7 +845,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_lists(self) -> List[Dict[str, Any]]:
-        """List all lists (queries/segments), paginated."""
+        """List all lists (queries/segments)."""
         return self._paginate("/lists", "osdi:lists")
 
     @retry_action_network_operation
@@ -980,7 +858,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_messages(self) -> List[Dict[str, Any]]:
-        """List all messages, paginated."""
+        """List all messages."""
         return self._paginate("/messages", "osdi:messages")
 
     @retry_action_network_operation
@@ -1001,42 +879,31 @@ class ActionNetworkConnector(BaseConnection):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """
-        Create a message. POSTing here always creates a **draft** — it shows
-        up as an email in the Action Network UI but is never sent. Sending
-        or scheduling delivery requires :meth:`send_message` /
-        :meth:`schedule_message` as a separate call against the id this
-        returns.
+        Create a **draft** message. It appears in the Action Network UI but is not sent
+        until :meth:`send_message` or :meth:`schedule_message` is called with its id.
 
-        AN requires ``subject``, ``body``, ``from``, and ``reply_to`` to send
-        or schedule a message (creation itself only requires ``subject``).
-        Without ``targets``, AN defaults to targeting the full list.
-        Target/wrapper changes are rate-limited by AN to one POST/PUT every
-        30 seconds.
+        Only ``subject`` is needed to create a draft; AN also requires ``body``,
+        ``from`` and ``reply_to`` to send or schedule it. AN allows one POST/PUT that
+        sets targets or wrapper every 30 seconds.
 
         Args:
             subject: Message subject line
             body: Message HTML body
             targets: List of target dicts, each ``{"href": "<query-url>"}``.
-                Omit for a full-list send; an empty list raises rather than
-                silently becoming one.
-            from_email: Sender address (AN field name is the reserved word
-                ``from``, so it can't be a plain kwarg)
+                ⚠ If omitted, AN targets the full list. An empty list raises, so that
+                a segment matching nobody cannot become a send to everyone.
+            from_email: Sender address, sent as ``from`` (a reserved word in Python)
             reply_to: Reply-to address
-            wrapper_id: Email wrapper UUID to apply (builds the
-                ``_links.osdi:wrapper`` href). Falls back to the
-                organizer's default wrapper if omitted.
+            wrapper_id: Email wrapper UUID. If omitted, AN uses the organizer's
+                default wrapper.
             **kwargs: Additional message fields (e.g. ``name``, ``tag_list``)
 
         Returns:
-            Created message resource (draft; not yet sent)
+            Created message resource
 
         Raises:
             ValueError: If ``targets`` is an empty list
         """
-        # An explicitly-empty target list is always a caller bug, and a
-        # dangerous one: omitting `targets` makes AN target the FULL list, so
-        # silently dropping [] turns "this segment matched nobody" into a
-        # send to everyone. Fail loudly instead of guessing.
         if targets is not None and len(targets) == 0:
             raise ValueError(
                 "create_message(targets=[]) is ambiguous: Action Network "
@@ -1056,9 +923,7 @@ class ActionNetworkConnector(BaseConnection):
             payload["reply_to"] = reply_to
         payload.update(kwargs)
         if wrapper_id:
-            # Copy before mutating: `_links` may have arrived through
-            # **kwargs, and setdefault() would hand back the caller's own
-            # dict for us to write into.
+            # Copy, because `_links` may be a dict the caller passed in **kwargs.
             links = dict(payload.get("_links") or {})
             links["osdi:wrapper"] = {
                 "href": f"{ACTION_NETWORK_API_BASE}/wrappers/{wrapper_id}"
@@ -1072,16 +937,8 @@ class ActionNetworkConnector(BaseConnection):
         self, message_id: str, fields: Dict[str, Any]
     ) -> Dict[str, Any]:
         """
-        Update a draft message (PUT). Only ``draft``-status messages can be
-        updated; changes to ``targets`` are rate-limited by AN to one
-        PUT every 30 seconds, same as create.
-
-        Args:
-            message_id: Message UUID
-            fields: Fields to update
-
-        Returns:
-            Updated message resource
+        Update a message and return it. AN only accepts this while its status is
+        ``draft``, and allows one change to ``targets`` every 30 seconds.
         """
         result = self._request(
             "PUT", f"/messages/{message_id}", json_body=fields
@@ -1095,15 +952,14 @@ class ActionNetworkConnector(BaseConnection):
         poll_interval: float = 5.0,
     ) -> Dict[str, Any]:
         """
-        Wait until a message is ready to send or schedule.
+        Wait until a message is ready to send or schedule. Never sends anything.
 
-        AN puts a message in ``calculating`` status after every create, and
-        after an update that changes targets, and refuses to send it until it is
-        ``draft`` again with ``total_targeted`` above 0. This only reads; it
-        never sends anything.
+        AN puts a message in ``calculating`` status after every create, and after an
+        update that changes targets, and refuses to send it until it is ``draft`` again
+        with ``total_targeted`` above 0.
 
-        Check ``total_targeted`` on the returned message before a real send: it
-        is the number of people about to be emailed.
+        Check ``total_targeted`` on the returned message before a real send: it is the
+        number of people about to be emailed.
 
         Args:
             message_id: Message UUID
@@ -1147,21 +1003,20 @@ class ActionNetworkConnector(BaseConnection):
     @retry_action_network_operation
     def send_message(self, message_id: str) -> Dict[str, Any]:
         """
-        Trigger immediate delivery of a message via AN's send helper.
+        ⚠ Send a message to its whole audience now.
 
-        Creating a message with :meth:`create_message` only ever produces a
-        draft — this is the separate call AN requires to actually send it.
-        AN requires the message to be in ``draft`` status with
-        ``total_targeted`` greater than 0 (i.e. targeting has finished
-        calculating and resolved to a non-empty audience); calling this too
-        soon after create/update — while AN is still calculating targets —
-        will fail. Call :meth:`wait_for_targeting` first.
+        The message must be in ``draft`` status with ``total_targeted`` above 0. AN is
+        still calculating targets for a while after a create or update, and sending then
+        fails, so call :meth:`wait_for_targeting` first.
+
+        A ConnectionError does not prove that nothing was sent: check the message's
+        status before calling this again.
 
         Args:
             message_id: Message UUID
 
         Returns:
-            AN's send-helper response
+            AN's response, or {} when it is empty, as it is on success
         """
         result = self._request("POST", f"/messages/{message_id}/send")
         return result or {}
@@ -1171,25 +1026,22 @@ class ActionNetworkConnector(BaseConnection):
         self, message_id: str, scheduled_start_date: Union[str, datetime]
     ) -> Dict[str, Any]:
         """
-        Schedule a message for future delivery via AN's schedule helper.
+        ⚠ Schedule a message for delivery to its whole audience.
 
-        Same preconditions as :meth:`send_message` (``draft`` status,
-        ``total_targeted`` > 0), plus ``scheduled_start_date`` must be in
-        the future.
+        The preconditions are those of :meth:`send_message`.
 
         Args:
             message_id: Message UUID
-            scheduled_start_date: A timezone-aware ``datetime``, or an
-                ISO-8601 string with ``Z`` or an offset, e.g.
+            scheduled_start_date: A future time, as a timezone-aware ``datetime`` or
+                an ISO-8601 string with ``Z`` or an offset, e.g.
                 ``"2026-10-01T12:00:00Z"``. Converted to UTC before sending.
 
         Returns:
-            AN's schedule-helper response
+            AN's response, or {} when it is empty, as it is on success
 
         Raises:
-            ValueError: If ``scheduled_start_date`` has no time zone (AN would
-                read a local time as UTC and send hours off) or is not a
-                timestamp
+            ValueError: If ``scheduled_start_date`` is not a timestamp, or has no time
+                zone (AN would read a local time as UTC and send hours off)
         """
         start = _utc_timestamp(scheduled_start_date)
         result = self._request(
@@ -1203,7 +1055,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_wrappers(self) -> List[Dict[str, Any]]:
-        """List all email wrappers, paginated."""
+        """List all email wrappers."""
         return self._paginate("/wrappers", "osdi:wrappers")
 
     @retry_action_network_operation
@@ -1215,13 +1067,10 @@ class ActionNetworkConnector(BaseConnection):
     @retry_action_network_operation
     def create_wrapper(self, **kwargs: Any) -> Dict[str, Any]:
         """
-        Create an email wrapper.
+        Create an email wrapper and return it.
 
         Args:
             **kwargs: Wrapper fields (header, footer, etc.)
-
-        Returns:
-            Created wrapper resource
         """
         result = self._request("POST", "/wrappers", json_body=kwargs)
         return result or {}
@@ -1230,7 +1079,7 @@ class ActionNetworkConnector(BaseConnection):
     def update_wrapper(
         self, wrapper_id: str, fields: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Update an email wrapper."""
+        """Update an email wrapper and return it."""
         result = self._request(
             "PUT", f"/wrappers/{wrapper_id}", json_body=fields
         )
@@ -1240,7 +1089,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_custom_fields(self) -> List[Dict[str, Any]]:
-        """List all custom field definitions, paginated."""
+        """List all custom field definitions."""
         return self._paginate("/metadata", "osdi:metadata")
 
     @retry_action_network_operation
@@ -1254,15 +1103,12 @@ class ActionNetworkConnector(BaseConnection):
         self, name: str, format: str, **kwargs: Any
     ) -> Dict[str, Any]:
         """
-        Create a custom field definition.
+        Create a custom field definition and return it.
 
         Args:
             name: Field name
             format: Field format (e.g. 'text', 'number', 'boolean')
             **kwargs: Additional metadata fields
-
-        Returns:
-            Created metadata resource
         """
         body: Dict[str, Any] = {"name": name, "format": format}
         body.update(kwargs)
@@ -1273,7 +1119,7 @@ class ActionNetworkConnector(BaseConnection):
     def update_custom_field(
         self, field_id: str, fields: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Update a custom field definition."""
+        """Update a custom field definition and return it."""
         result = self._request(
             "PUT", f"/metadata/{field_id}", json_body=fields
         )
@@ -1283,7 +1129,7 @@ class ActionNetworkConnector(BaseConnection):
 
     @retry_action_network_operation
     def list_event_campaigns(self) -> List[Dict[str, Any]]:
-        """List all event campaigns, paginated."""
+        """List all event campaigns."""
         return self._paginate(
             "/event_campaigns", "action_network:event_campaigns"
         )
@@ -1298,16 +1144,7 @@ class ActionNetworkConnector(BaseConnection):
     def create_event_campaign(
         self, title: str, **kwargs: Any
     ) -> Dict[str, Any]:
-        """
-        Create an event campaign.
-
-        Args:
-            title: Campaign title
-            **kwargs: Additional campaign fields
-
-        Returns:
-            Created event campaign resource
-        """
+        """Create an event campaign and return it. ``**kwargs`` are additional fields."""
         body: Dict[str, Any] = {"title": title}
         body.update(kwargs)
         result = self._request(
@@ -1319,7 +1156,7 @@ class ActionNetworkConnector(BaseConnection):
     def update_event_campaign(
         self, campaign_id: str, fields: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Update an event campaign."""
+        """Update an event campaign and return it."""
         result = self._request(
             "PUT", f"/event_campaigns/{campaign_id}", json_body=fields
         )
@@ -1329,7 +1166,7 @@ class ActionNetworkConnector(BaseConnection):
     def list_campaign_events(
         self, campaign_id: str
     ) -> List[Dict[str, Any]]:
-        """List events in an event campaign, paginated."""
+        """List events in an event campaign."""
         return self._paginate(
             f"/event_campaigns/{campaign_id}/events", "osdi:events"
         )
@@ -1338,16 +1175,7 @@ class ActionNetworkConnector(BaseConnection):
     def create_campaign_event(
         self, campaign_id: str, event_data: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """
-        Create an event within an event campaign.
-
-        Args:
-            campaign_id: Event campaign UUID
-            event_data: Event data dict
-
-        Returns:
-            Created event resource
-        """
+        """Create an event within an event campaign and return it."""
         result = self._request(
             "POST",
             f"/event_campaigns/{campaign_id}/events",

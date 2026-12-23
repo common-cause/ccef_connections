@@ -1,9 +1,9 @@
-"""Connectors for various services.
+"""
+Connectors for various services.
 
-Connectors are imported lazily (PEP 562) so that importing this package does
-not require the third-party dependencies of every connector. Connectors whose
-dependencies live behind an extra raise an ImportError with the matching
-``pip install`` hint if that extra is not installed.
+Imported lazily (PEP 562), so importing this package does not require every
+connector's third-party dependencies. A connector whose dependencies live behind an
+extra raises an ImportError with the ``pip install`` hint if it is not installed.
 """
 
 import importlib

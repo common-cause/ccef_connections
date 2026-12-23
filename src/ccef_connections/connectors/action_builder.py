@@ -1,32 +1,19 @@
 """
-Action Builder connector for CCEF connections library.
+Action Builder connector (OSDI API v1.2.0).
 
-This module provides access to the Action Builder API (OSDI v1.2.0),
-covering Campaigns, Entity Types, Connection Types, People/Entities,
-Tags, Taggings, and Connections.
+Covers campaigns, entity types, connection types, people/entities, tags,
+taggings, notes and connections.
 
-Authentication uses a static API token in the OSDI-API-Token header.
-Pagination is page-based (page/per_page/total_pages) rather than
-cursor-based like Action Network.
+There is no endpoint for creating or updating a tagging directly. Tags are
+written as ``add_tags`` on the Person Signup Helper (POST .../people) or the
+Connection Helper (POST .../connections). To replace a tag value:
 
-API limitations:
-- Connections are created/updated via the Connection Helper (POST)
-- Taggings can only be read or deleted (no create/update via API)
+    1. ``delete_tagging()`` for each existing tagging.
+    2. ``update_entity_with_tags()`` with the new value.
 
-Tag update pattern (update_records workflow):
-  Replacing an existing tag value requires two API calls:
-    1. DELETE /campaigns/{id}/tags/{tag_id}/taggings/{tagging_id}
-       — removes the existing tagging. 404 is treated as success
-         (tagging already absent = desired state achieved).
-    2. POST /campaigns/{id}/people  (Person Signup Helper)
-       — writes the new value via add_tags + identifiers.
-  NOTE: There is no 'remove_tags' parameter in the POST body.
-  Passing one causes a 500 Internal Server Error from the AB API.
+There is no ``remove_tags`` parameter; sending one makes the API return a 500.
 
-Retry policy:
-  retry_action_builder_operation retries only on RateLimitError (429).
-  All other errors (including 4xx/5xx ConnectionError) fail immediately
-  so callers see the real error without waiting through backoff.
+Only a 429 is retried. Every other error is raised immediately.
 """
 
 import logging
@@ -52,8 +39,13 @@ class ActionBuilderConnector(BaseConnection):
     """
     Action Builder connector for field organizing and relationship mapping.
 
-    Provides access to Action Builder resources using the OSDI/HAL+JSON
-    API v1.2.0 with a static API token.
+    Reads ``ACTION_BUILDER_CREDENTIALS_PASSWORD``, a JSON object with
+    ``api_token`` and ``subdomain``. Every ID argument is the resource's UUID,
+    which Action Builder also calls its interact_id.
+
+    API methods raise AuthenticationError on 401, RateLimitError on a 429 that
+    outlasts the retries, and ConnectionError on anything else, with the HTTP
+    status in ``status_code``.
 
     Examples:
         >>> connector = ActionBuilderConnector()
@@ -63,7 +55,6 @@ class ActionBuilderConnector(BaseConnection):
     """
 
     def __init__(self) -> None:
-        """Initialize the Action Builder connector."""
         super().__init__()
         self._api_token: Optional[str] = None
         self._subdomain: Optional[str] = None
@@ -71,7 +62,7 @@ class ActionBuilderConnector(BaseConnection):
 
     def connect(self) -> None:
         """
-        Establish connection to Action Builder by loading credentials.
+        Load the credentials. Makes no API call, so a bad token is not detected here.
 
         Raises:
             CredentialError: If credentials are missing or malformed
@@ -87,10 +78,8 @@ class ActionBuilderConnector(BaseConnection):
             self._is_connected = True
             logger.info("Successfully connected to Action Builder")
         except CredentialError:
-            # Re-raised as-is: a missing credential is not a connection
-            # failure, and the two are sibling classes so wrapping meant
-            # `except CredentialError` could never fire. Matches the docstring
-            # above and SheetsConnector/BigQueryConnector/etc.
+            # Not wrapped: CredentialError and ConnectionError are siblings, so
+            # wrapping would hide it from `except CredentialError`.
             logger.error("Failed to connect to Action Builder: credentials missing")
             raise
         except Exception as e:
@@ -100,7 +89,7 @@ class ActionBuilderConnector(BaseConnection):
             ) from e
 
     def disconnect(self) -> None:
-        """Clear the Action Builder connection."""
+        """Clear the credentials from memory."""
         self._api_token = None
         self._subdomain = None
         self._base_url = None
@@ -108,12 +97,7 @@ class ActionBuilderConnector(BaseConnection):
         logger.debug("Disconnected from Action Builder")
 
     def health_check(self) -> bool:
-        """
-        Check connection health by fetching the first page of campaigns.
-
-        Returns:
-            True if connected and API responds, False otherwise
-        """
+        """Return True if connected and a one-row read of campaigns succeeds."""
         if not self._is_connected or not self._api_token:
             return False
         try:
@@ -122,10 +106,7 @@ class ActionBuilderConnector(BaseConnection):
         except Exception:
             return False
 
-    # -- HTTP helpers ---------------------------------------------------------
-
     def _get_headers(self) -> Dict[str, str]:
-        """Return request headers with the API token."""
         return {
             "OSDI-Api-Token": self._api_token or "",
             "Content-Type": "application/json",
@@ -139,7 +120,7 @@ class ActionBuilderConnector(BaseConnection):
         json_body: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Central HTTP method with error handling.
+        Send one request, connecting first if needed.
 
         Args:
             method: HTTP method (GET, POST, PUT, DELETE)
@@ -204,7 +185,7 @@ class ActionBuilderConnector(BaseConnection):
         params: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Iterate through all pages using page-based pagination.
+        Collect every page. Action Builder pages by number, not by cursor.
 
         Args:
             path: API path
@@ -212,7 +193,7 @@ class ActionBuilderConnector(BaseConnection):
             params: Additional query parameters
 
         Returns:
-            Combined list of all resources across all pages
+            Combined list of the resources on all pages
         """
         results: List[Dict[str, Any]] = []
         page = 1
@@ -238,19 +219,13 @@ class ActionBuilderConnector(BaseConnection):
 
         return results
 
-    # -- Campaigns ------------------------------------------------------------
-
     @retry_action_builder_operation
     def list_campaigns(self, modified_since: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         List all campaigns.
 
         Args:
-            modified_since: Optional ISO-8601 datetime string; filters to
-                campaigns modified after this date
-
-        Returns:
-            List of campaign resources
+            modified_since: ISO-8601 datetime; only campaigns modified after it
         """
         params: Dict[str, Any] = {}
         if modified_since:
@@ -259,31 +234,13 @@ class ActionBuilderConnector(BaseConnection):
 
     @retry_action_builder_operation
     def get_campaign(self, campaign_id: str) -> Dict[str, Any]:
-        """
-        Get a single campaign by ID.
-
-        Args:
-            campaign_id: Campaign UUID
-
-        Returns:
-            Campaign resource dict
-        """
+        """Get one campaign."""
         result = self._request("GET", f"/campaigns/{campaign_id}")
         return result or {}
 
-    # -- Entity Types ---------------------------------------------------------
-
     @retry_action_builder_operation
     def list_entity_types(self, campaign_id: str) -> List[Dict[str, Any]]:
-        """
-        List all entity types for a campaign (read-only).
-
-        Args:
-            campaign_id: Campaign UUID
-
-        Returns:
-            List of entity type resources
-        """
+        """List a campaign's entity types (read-only in the API)."""
         return self._paginate(
             f"/campaigns/{campaign_id}/entity_types",
             "action_builder:entity_types",
@@ -291,34 +248,15 @@ class ActionBuilderConnector(BaseConnection):
 
     @retry_action_builder_operation
     def get_entity_type(self, campaign_id: str, type_id: str) -> Dict[str, Any]:
-        """
-        Get a single entity type by ID (read-only).
-
-        Args:
-            campaign_id: Campaign UUID
-            type_id: Entity type UUID
-
-        Returns:
-            Entity type resource dict
-        """
+        """Get one entity type."""
         result = self._request(
             "GET", f"/campaigns/{campaign_id}/entity_types/{type_id}"
         )
         return result or {}
 
-    # -- Connection Types -----------------------------------------------------
-
     @retry_action_builder_operation
     def list_connection_types(self, campaign_id: str) -> List[Dict[str, Any]]:
-        """
-        List all connection types for a campaign (read-only).
-
-        Args:
-            campaign_id: Campaign UUID
-
-        Returns:
-            List of connection type resources
-        """
+        """List a campaign's connection types (read-only in the API)."""
         return self._paginate(
             f"/campaigns/{campaign_id}/connection_types",
             "action_builder:connection_types",
@@ -326,22 +264,11 @@ class ActionBuilderConnector(BaseConnection):
 
     @retry_action_builder_operation
     def get_connection_type(self, campaign_id: str, type_id: str) -> Dict[str, Any]:
-        """
-        Get a single connection type by ID (read-only).
-
-        Args:
-            campaign_id: Campaign UUID
-            type_id: Connection type UUID
-
-        Returns:
-            Connection type resource dict
-        """
+        """Get one connection type."""
         result = self._request(
             "GET", f"/campaigns/{campaign_id}/connection_types/{type_id}"
         )
         return result or {}
-
-    # -- People / Entities ----------------------------------------------------
 
     @retry_action_builder_operation
     def list_people(
@@ -352,11 +279,9 @@ class ActionBuilderConnector(BaseConnection):
 
         Args:
             campaign_id: Campaign UUID
-            modified_since: Optional ISO-8601 datetime; filters by modified_date
+            modified_since: ISO-8601 datetime; only entities modified after it.
+                Replaces any ``filter`` passed in ``filters``.
             **filters: Additional query parameters
-
-        Returns:
-            List of person/entity resources
         """
         params: Dict[str, Any] = dict(filters)
         if modified_since:
@@ -369,16 +294,7 @@ class ActionBuilderConnector(BaseConnection):
 
     @retry_action_builder_operation
     def get_person(self, campaign_id: str, person_id: str) -> Dict[str, Any]:
-        """
-        Get a single person/entity by ID.
-
-        Args:
-            campaign_id: Campaign UUID
-            person_id: Person/entity UUID
-
-        Returns:
-            Person/entity resource dict
-        """
+        """Get one person/entity."""
         result = self._request(
             "GET", f"/campaigns/{campaign_id}/people/{person_id}"
         )
@@ -387,11 +303,11 @@ class ActionBuilderConnector(BaseConnection):
     @retry_action_builder_operation
     def create_person(self, campaign_id: str, **fields: Any) -> Dict[str, Any]:
         """
-        Create a new person/entity in a campaign.
+        Create a person/entity. Use ``insert_entity`` to set tags as well.
 
         Args:
             campaign_id: Campaign UUID
-            **fields: Person/entity fields to set
+            **fields: OSDI person fields, sent under ``person``
 
         Returns:
             Created person/entity resource
@@ -413,7 +329,8 @@ class ActionBuilderConnector(BaseConnection):
         Args:
             campaign_id: Campaign UUID
             person_id: Person/entity UUID
-            fields: Fields to update
+            fields: Fields to update, sent as the whole request body (not
+                nested under ``person``)
 
         Returns:
             Updated person/entity resource
@@ -427,28 +344,12 @@ class ActionBuilderConnector(BaseConnection):
 
     @retry_action_builder_operation
     def delete_person(self, campaign_id: str, person_id: str) -> None:
-        """
-        Delete a person/entity from a campaign.
-
-        Args:
-            campaign_id: Campaign UUID
-            person_id: Person/entity UUID
-        """
+        """Delete a person/entity from a campaign."""
         self._request("DELETE", f"/campaigns/{campaign_id}/people/{person_id}")
-
-    # -- Tags -----------------------------------------------------------------
 
     @retry_action_builder_operation
     def list_tags(self, campaign_id: str) -> List[Dict[str, Any]]:
-        """
-        List all tags for a campaign.
-
-        Args:
-            campaign_id: Campaign UUID
-
-        Returns:
-            List of tag resources
-        """
+        """List all tags in a campaign."""
         return self._paginate(
             f"/campaigns/{campaign_id}/tags",
             "osdi:tags",
@@ -456,16 +357,7 @@ class ActionBuilderConnector(BaseConnection):
 
     @retry_action_builder_operation
     def get_tag(self, campaign_id: str, tag_id: str) -> Dict[str, Any]:
-        """
-        Get a single tag by ID.
-
-        Args:
-            campaign_id: Campaign UUID
-            tag_id: Tag UUID
-
-        Returns:
-            Tag resource dict
-        """
+        """Get one tag."""
         result = self._request("GET", f"/campaigns/{campaign_id}/tags/{tag_id}")
         return result or {}
 
@@ -504,30 +396,15 @@ class ActionBuilderConnector(BaseConnection):
 
     @retry_action_builder_operation
     def delete_tag(self, campaign_id: str, tag_id: str) -> None:
-        """
-        Delete a tag from a campaign.
-
-        Args:
-            campaign_id: Campaign UUID
-            tag_id: Tag UUID
-        """
+        """Delete a tag from a campaign."""
         self._request("DELETE", f"/campaigns/{campaign_id}/tags/{tag_id}")
-
-    # -- Taggings (read + delete only) ----------------------------------------
 
     @retry_action_builder_operation
     def list_taggings(self, campaign_id: str, tag_id: str) -> List[Dict[str, Any]]:
         """
-        List all taggings for a tag.
+        List all taggings of a tag.
 
-        Note: Create/update not supported via API — use the UI.
-
-        Args:
-            campaign_id: Campaign UUID
-            tag_id: Tag UUID
-
-        Returns:
-            List of tagging resources
+        To create one, send ``add_tags`` (see ``update_entity_with_tags``).
         """
         return self._paginate(
             f"/campaigns/{campaign_id}/tags/{tag_id}/taggings",
@@ -538,16 +415,7 @@ class ActionBuilderConnector(BaseConnection):
     def list_person_taggings(
         self, campaign_id: str, person_id: str
     ) -> List[Dict[str, Any]]:
-        """
-        List all taggings for a person/entity.
-
-        Args:
-            campaign_id: Campaign UUID
-            person_id: Person/entity UUID
-
-        Returns:
-            List of tagging resources
-        """
+        """List all taggings on a person/entity."""
         return self._paginate(
             f"/campaigns/{campaign_id}/people/{person_id}/taggings",
             "osdi:taggings",
@@ -558,16 +426,7 @@ class ActionBuilderConnector(BaseConnection):
         self, campaign_id: str, tag_id: str, tagging_id: str
     ) -> str:
         """
-        Delete a tagging.
-
-        A 404 response is treated as success: if the tagging no longer exists
-        (e.g. deleted by a previous sync run), the desired state is already
-        achieved and we can proceed.
-
-        Args:
-            campaign_id: Campaign UUID
-            tag_id: Tag UUID
-            tagging_id: Tagging UUID
+        Delete a tagging. A 404 counts as success, since the tagging is already gone.
 
         Returns:
             'ok' if the tagging was deleted, '404' if it was already absent.
@@ -590,24 +449,11 @@ class ActionBuilderConnector(BaseConnection):
                 return '404'
             raise
 
-    # -- Connections (read + update only) -------------------------------------
-
     @retry_action_builder_operation
     def list_connections(
         self, campaign_id: str, person_id: str
     ) -> List[Dict[str, Any]]:
-        """
-        List all connections for a person/entity.
-
-        Note: Create not supported via API — use the Connection Helper UI.
-
-        Args:
-            campaign_id: Campaign UUID
-            person_id: Person/entity UUID
-
-        Returns:
-            List of connection resources
-        """
+        """List all connections of a person/entity."""
         return self._paginate(
             f"/campaigns/{campaign_id}/people/{person_id}/connections",
             "action_builder:connections",
@@ -617,17 +463,7 @@ class ActionBuilderConnector(BaseConnection):
     def get_connection(
         self, campaign_id: str, person_id: str, connection_id: str
     ) -> Dict[str, Any]:
-        """
-        Get a single connection by ID.
-
-        Args:
-            campaign_id: Campaign UUID
-            person_id: Person/entity UUID
-            connection_id: Connection UUID
-
-        Returns:
-            Connection resource dict
-        """
+        """Get one connection of a person/entity."""
         result = self._request(
             "GET",
             f"/campaigns/{campaign_id}/people/{person_id}/connections/{connection_id}",
@@ -642,18 +478,16 @@ class ActionBuilderConnector(BaseConnection):
         add_tags: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         """
-        Update an existing entity's tags via the Person Signup Helper.
+        Add tags to an existing entity via the Person Signup Helper.
 
-        Posts to the Person Signup Helper endpoint with ``identifiers`` set to
-        the entity's interact_id, which tells ActionBuilder to update the
-        existing entity rather than create a new one.
-
-        To replace an existing tag value, first call delete_tagging() for each
-        existing tagging to remove, then call this method to add the new value.
+        Sending the entity's interact_id as the identifier is what makes the
+        helper update it instead of creating a new entity. To replace a tag
+        value, call delete_tagging() on each old tagging first.
 
         Args:
-            campaign_id: Campaign UUID (interact_id)
-            entity_interact_id: Entity interact_id UUID (36 chars)
+            campaign_id: Campaign UUID
+            entity_interact_id: Entity interact_id, without the
+                ``action_builder:`` prefix
             add_tags: List of tag dicts, each with keys:
                 ``action_builder:section``, ``action_builder:field``, ``name``
 
@@ -680,17 +514,14 @@ class ActionBuilderConnector(BaseConnection):
         add_tags: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Insert a new entity via the Person Signup Helper.
-
-        Posts to the Person Signup Helper endpoint without ``identifiers``,
-        which creates a new entity in ActionBuilder.
+        Create a new entity via the Person Signup Helper, optionally with tags.
 
         Args:
-            campaign_id: Campaign UUID (interact_id)
-            person_data: OSDI person fields dict (given_name, family_name,
-                email_addresses, phone_numbers, postal_addresses, etc.)
-            add_tags: Optional list of tag dicts, each with keys:
-                ``action_builder:section``, ``action_builder:field``, ``name``
+            campaign_id: Campaign UUID
+            person_data: OSDI person fields (given_name, family_name,
+                email_addresses, phone_numbers, postal_addresses, etc.). Without
+                ``identifiers``, the helper creates a new entity.
+            add_tags: Tag dicts, as in ``update_entity_with_tags``
 
         Returns:
             Response dict from the API
@@ -718,17 +549,15 @@ class ActionBuilderConnector(BaseConnection):
         """
         Append a note to an existing entity via the Person Signup Helper.
 
-        Notes are a special tag field_type in Action Builder. Each call
-        creates a new note entry — it does not overwrite existing notes on
-        the same field.
+        Notes are a tag field_type in Action Builder. Each call adds a new note;
+        it does not overwrite existing notes on the same field.
 
         Args:
-            campaign_id: Campaign UUID (interact_id)
-            entity_interact_id: Entity interact_id UUID (36 chars)
-            section: The section the note field belongs to
-                (e.g. ``'Outreach'``)
-            field: The note field name
-                (e.g. ``'Contact Notes'``)
+            campaign_id: Campaign UUID
+            entity_interact_id: Entity interact_id, without the
+                ``action_builder:`` prefix
+            section: Section the note field belongs to (e.g. ``'Outreach'``)
+            field: Note field name (e.g. ``'Contact Notes'``)
             name: Short label / subject for the note
             note_body: Full text of the note
 
@@ -763,20 +592,19 @@ class ActionBuilderConnector(BaseConnection):
         add_tags: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Create a connection between two entities via the Connection Helper.
+        Connect two entities via the Connection Helper.
 
-        If a connection already exists between the two entities it is updated
-        (tags are added); otherwise a new connection is created.
+        If they are already connected, the existing connection is updated and the
+        tags are added to it.
 
         Args:
             campaign_id: Campaign UUID
             person_id: One side of the connection (entity UUID)
             connected_person_id: Other side of the connection (entity UUID)
-            add_tags: Optional list of tag dicts, each with keys:
-                ``action_builder:section``, ``action_builder:field``, ``name``
+            add_tags: Tag dicts, as in ``update_entity_with_tags``
 
         Returns:
-            Response dict from the API (connection resource)
+            Connection resource
         """
         body: Dict[str, Any] = {
             "connection": {
@@ -801,21 +629,19 @@ class ActionBuilderConnector(BaseConnection):
         add_tags: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         """
-        Update an existing connection's tags via the Connection Helper.
+        Add tags to the connection between two entities.
 
-        The connection is identified by the two entity IDs. Uses the same
-        endpoint as ``create_connection`` but communicates intent: the
-        connection is expected to exist already and we are adding tags to it.
+        This is the same request as ``create_connection``, so it creates the
+        connection if there isn't one.
 
         Args:
             campaign_id: Campaign UUID
             person_id: One side of the connection (entity UUID)
             connected_person_id: Other side of the connection (entity UUID)
-            add_tags: List of tag dicts, each with keys:
-                ``action_builder:section``, ``action_builder:field``, ``name``
+            add_tags: Tag dicts, as in ``update_entity_with_tags``
 
         Returns:
-            Response dict from the API (connection resource)
+            Connection resource
         """
         result = self._request(
             "POST",
@@ -841,18 +667,16 @@ class ActionBuilderConnector(BaseConnection):
         note_body: str,
     ) -> Dict[str, Any]:
         """
-        Append a note to a connection between two entities via the Connection Helper.
+        Append a note to the connection between two entities.
 
-        The connection is identified by the two entity IDs. If a connection
-        already exists between them it is updated; otherwise a new connection
-        is created with the note attached.
+        Creates the connection if there isn't one.
 
         Args:
             campaign_id: Campaign UUID
             person_id: One side of the connection (entity UUID)
             connected_person_id: Other side of the connection (entity UUID)
-            section: The section the note field belongs to
-            field: The note field name
+            section: Section the note field belongs to
+            field: Note field name
             name: Short label / subject for the note
             note_body: Full text of the note
 
@@ -887,13 +711,7 @@ class ActionBuilderConnector(BaseConnection):
         inactive: bool,
     ) -> Dict[str, Any]:
         """
-        Update a connection's inactive status.
-
-        Args:
-            campaign_id: Campaign UUID
-            person_id: Person/entity UUID
-            connection_id: Connection UUID
-            inactive: True to mark the connection inactive, False to reactivate
+        Mark a connection inactive (``inactive=True``) or reactivate it (``False``).
 
         Returns:
             Updated connection resource

@@ -1,17 +1,8 @@
-"""Transactional email connector for the CCEF connections library.
-
-Sends transactional email (e.g. login magic-links, notifications) through
-Resend's HTTP API (https://resend.com). Uses a static API key in a Bearer
-``Authorization`` header; the send endpoint takes a simple JSON body.
-
-Only depends on ``requests`` (a base install dependency), so no extra is
-required — it's available from the plain ``ccef-connections`` install, like
-the Action Network and Geocodio connectors.
+"""Transactional email connector: sends login links and notifications through Resend.
 
 Examples:
     >>> from ccef_connections import EmailConnector
     >>> email = EmailConnector()
-    >>> email.connect()
     >>> email.send(
     ...     to="director@example.org",
     ...     subject="Your sign-in link",
@@ -43,33 +34,29 @@ RESEND_API_BASE = "https://api.resend.com"
 class EmailConnector(BaseConnection):
     """Transactional email connector backed by Resend.
 
-    The from-address can be supplied per-call (``from_addr``) or defaulted
-    from the ``RESEND_FROM_EMAIL`` environment variable. Resend requires the
-    sending domain to be verified (or the from-address to be on Resend's
-    shared sending domain).
+    The API key is read from ``RESEND_API_KEY_PASSWORD``. Resend requires the
+    sending domain to be verified, or the from-address to be on its shared
+    sending domain. Connects on first use.
     """
 
     def __init__(self) -> None:
-        """Initialize the email connector."""
         super().__init__()
         self._api_key: Optional[str] = None
 
     def connect(self) -> None:
-        """Load the Resend API key and mark the connector connected.
+        """Load the Resend API key. Makes no API call.
 
         Raises:
             CredentialError: If the API key is missing
-            ConnectionError: If credential loading fails
+            ConnectionError: If credential loading fails for any other reason
         """
         try:
             self._api_key = self._credential_manager.get_resend_api_key()
             self._is_connected = True
             logger.info("Successfully connected to Resend email service")
         except CredentialError:
-            # Re-raised as-is: a missing credential is not a connection
-            # failure, and the two are sibling classes so wrapping meant
-            # `except CredentialError` could never fire. Matches the docstring
-            # above and SheetsConnector/BigQueryConnector/etc.
+            # Not wrapped: CredentialError and ConnectionError are siblings, so
+            # wrapping would hide this from callers that catch CredentialError.
             logger.error("Failed to connect to Resend: credentials missing")
             raise
         except Exception as e:
@@ -77,22 +64,16 @@ class EmailConnector(BaseConnection):
             raise ConnectionError(f"Failed to connect to Resend: {str(e)}") from e
 
     def disconnect(self) -> None:
-        """Clear the Resend connection."""
         self._api_key = None
         self._is_connected = False
         logger.debug("Disconnected from Resend")
 
     def health_check(self) -> bool:
-        """Return True if connected with a non-empty API key.
-
-        Mirrors the Geocodio connector: no live API call (Resend has no free
-        health endpoint, and we don't want to send a probe email)."""
+        """Whether an API key is loaded. Makes no API call: Resend has no free
+        health endpoint, and a test send would be a real email."""
         return bool(self._is_connected and self._api_key)
 
-    # -- HTTP helpers ---------------------------------------------------------
-
     def _headers(self) -> Dict[str, str]:
-        """Return request headers with the Bearer API key."""
         return {
             "Authorization": f"Bearer {self._api_key or ''}",
             "Content-Type": "application/json",
@@ -104,18 +85,12 @@ class EmailConnector(BaseConnection):
         path: str,
         json_body: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Central HTTP method with error handling.
+        """Make one request and return the parsed JSON, or None for a 204.
 
-        Args:
-            method: HTTP method (GET, POST)
-            path: API path relative to the Resend base (e.g. '/emails')
-            json_body: JSON request body
-
-        Returns:
-            Parsed JSON response, or None for 204 No Content
+        ``path`` is relative to the Resend base URL (e.g. '/emails').
 
         Raises:
-            AuthenticationError: On 401/403 responses (bad/again API key)
+            AuthenticationError: On 401/403 responses (bad API key)
             RateLimitError: On 429 responses
             ConnectionError: On other HTTP errors or network failures
         """
@@ -157,8 +132,6 @@ class EmailConnector(BaseConnection):
 
         return resp.json()
 
-    # -- Public API -----------------------------------------------------------
-
     @retry_email_operation
     def send(
         self,
@@ -175,18 +148,20 @@ class EmailConnector(BaseConnection):
         Args:
             to: Recipient address, or a list of addresses.
             subject: Subject line.
-            html: HTML body (provide ``html`` and/or ``text``).
+            html: HTML body. Give ``html``, ``text`` or both.
             text: Plain-text body.
-            from_addr: Sender, e.g. ``"Name <addr@domain>"``. Falls back to
-                the ``RESEND_FROM_EMAIL`` env var if not given.
-            reply_to: Optional reply-to address(es).
+            from_addr: Sender, e.g. ``"Name <addr@domain>"``. Defaults to the
+                ``RESEND_FROM_EMAIL`` env var.
+            reply_to: Optional reply-to address or list of addresses.
 
         Returns:
-            Resend's response dict (includes the message ``id`` on success).
+            Resend's response dict, which includes the message ``id``.
 
         Raises:
-            ValueError: If no sender resolves, or neither body is given.
-            AuthenticationError / RateLimitError / ConnectionError: see ``_request``.
+            ValueError: If there is no sender or no body.
+            AuthenticationError: On 401/403 (bad API key).
+            RateLimitError: On 429, after 5 attempts.
+            ConnectionError: On other HTTP errors or network failures.
         """
         sender = from_addr or os.getenv("RESEND_FROM_EMAIL")
         if not sender:
