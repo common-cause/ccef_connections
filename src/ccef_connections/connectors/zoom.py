@@ -1,11 +1,8 @@
 """
-Zoom connector for CCEF connections library.
+Zoom connector (API v2): meetings, webinars, registrants and attendee lists.
 
-This module provides access to the Zoom API v2 for retrieving meeting and
-webinar data, with a focus on pulling attendee/participant lists from large
-events hosted for membership.
-
-Uses Server-to-Server OAuth with direct HTTP via the requests library.
+Its main use is pulling attendee lists from large member events. It uses
+Server-to-Server OAuth.
 """
 
 import base64
@@ -34,11 +31,11 @@ class ZoomConnector(BaseConnection):
     """
     Zoom connector for meeting and webinar attendee retrieval.
 
-    Provides access to Zoom meetings, webinars, and their participant/attendee
-    lists using Server-to-Server OAuth authentication.
-
-    Credentials are stored as JSON in ZOOM_CREDENTIALS_PASSWORD env var:
+    Credentials are JSON in the ZOOM_CREDENTIALS_PASSWORD env var:
     {"account_id": "...", "client_id": "...", "client_secret": "..."}
+
+    List methods follow every page. On all of them, ``**kwargs`` are extra query
+    parameters.
 
     Examples:
         >>> connector = ZoomConnector()
@@ -48,19 +45,18 @@ class ZoomConnector(BaseConnection):
     """
 
     def __init__(self) -> None:
-        """Initialize the Zoom connector."""
         super().__init__()
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
 
     def connect(self) -> None:
         """
-        Establish connection to Zoom by obtaining a Server-to-Server OAuth token.
+        Load the credentials and get an OAuth token.
 
         Raises:
             CredentialError: If Zoom credentials are missing or invalid
-            AuthenticationError: If OAuth token request fails
-            ConnectionError: If connection setup fails
+            AuthenticationError: If Zoom refuses the token request
+            ConnectionError: If the connection fails for any other reason
         """
         try:
             creds = self._credential_manager.get_zoom_credentials()
@@ -70,10 +66,8 @@ class ZoomConnector(BaseConnection):
             self._is_connected = True
             logger.info("Successfully connected to Zoom")
         except CredentialError:
-            # Re-raised as-is: a missing credential is not a connection
-            # failure, and the two are sibling classes so wrapping meant
-            # `except CredentialError` could never fire. Matches the docstring
-            # above and SheetsConnector/BigQueryConnector/etc.
+            # Not wrapped: CredentialError and ConnectionError are siblings, so
+            # wrapping would hide it from `except CredentialError`.
             logger.error("Failed to connect to Zoom: credentials missing")
             raise
         except AuthenticationError:
@@ -84,21 +78,14 @@ class ZoomConnector(BaseConnection):
             raise ConnectionError(f"Failed to connect to Zoom: {str(e)}") from e
 
     def disconnect(self) -> None:
-        """Clear the Zoom connection and token."""
+        """Clear the token from memory."""
         self._access_token = None
         self._token_expires_at = 0.0
         self._is_connected = False
         logger.debug("Disconnected from Zoom")
 
     def health_check(self) -> bool:
-        """
-        Check if the Zoom connection is healthy.
-
-        Verifies the token is valid by calling GET /v2/users/me.
-
-        Returns:
-            True if connected and token is valid, False otherwise
-        """
+        """Return True if connected and GET /v2/users/me succeeds."""
         if not self._is_connected or not self._access_token:
             return False
         try:
@@ -107,21 +94,15 @@ class ZoomConnector(BaseConnection):
         except Exception:
             return False
 
-    # ── Token management ──────────────────────────────────────────────
-
     def _fetch_token(
         self, account_id: str, client_id: str, client_secret: str
     ) -> None:
         """
         Fetch a Server-to-Server OAuth access token.
 
-        Args:
-            account_id: Zoom account ID
-            client_id: OAuth application client ID
-            client_secret: OAuth application client secret
-
         Raises:
-            AuthenticationError: If token request fails
+            AuthenticationError: If Zoom refuses the request
+            ConnectionError: If the token endpoint can't be reached
         """
         basic_auth = base64.b64encode(
             f"{client_id}:{client_secret}".encode()
@@ -149,7 +130,7 @@ class ZoomConnector(BaseConnection):
 
         data = resp.json()
         self._access_token = data["access_token"]
-        # Expire slightly early to avoid edge cases
+        # Expire a minute early so a token can't lapse mid-request.
         self._token_expires_at = time.time() + data.get("expires_in", 3600) - 60
         logger.debug("Zoom OAuth token obtained")
 
@@ -163,19 +144,12 @@ class ZoomConnector(BaseConnection):
             )
 
     def _get_headers(self) -> Dict[str, str]:
-        """
-        Return authorization headers, refreshing the token if needed.
-
-        Returns:
-            Dict with Authorization and Content-Type headers
-        """
+        """Return request headers, refreshing the token if needed."""
         self._refresh_token_if_needed()
         return {
             "Authorization": f"Bearer {self._access_token}",
             "Content-Type": "application/json",
         }
-
-    # ── HTTP helpers ──────────────────────────────────────────────────
 
     def _request(
         self,
@@ -185,7 +159,8 @@ class ZoomConnector(BaseConnection):
         json_body: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Central HTTP method with auth headers and auto-refresh on 401.
+        Send one request, connecting first if needed. A 401 refreshes the token
+        and retries once.
 
         Args:
             method: HTTP method (GET, POST, PUT, PATCH, DELETE)
@@ -197,9 +172,9 @@ class ZoomConnector(BaseConnection):
             Parsed JSON response, or None for 204 No Content
 
         Raises:
-            AuthenticationError: If authentication fails after retry
-            RateLimitError: If rate limited by the API
-            ConnectionError: If the request fails
+            AuthenticationError: If Zoom still returns 401 after the refresh
+            RateLimitError: On 429 responses
+            ConnectionError: On other HTTP errors or network failures
         """
         if not self._is_connected and not self._access_token:
             self.connect()
@@ -218,7 +193,6 @@ class ZoomConnector(BaseConnection):
         except requests.RequestException as e:
             raise ConnectionError(f"Zoom API request failed: {e}") from e
 
-        # Auto-refresh on 401 and retry once
         if resp.status_code == 401:
             logger.debug("Received 401, refreshing token and retrying")
             self._token_expires_at = 0.0  # Force refresh
@@ -266,16 +240,13 @@ class ZoomConnector(BaseConnection):
         page_size: int = 300,
     ) -> List[Dict[str, Any]]:
         """
-        Generic pagination helper using next_page_token.
+        Collect every page, following next_page_token.
 
         Args:
             path: API path
-            params: Query parameters for the first request
+            params: Query parameters for every page
             resource_key: Key in the response that contains the resource list
             page_size: Number of records per page (max 300)
-
-        Returns:
-            Combined list of all resources across pages
         """
         results: List[Dict[str, Any]] = []
         current_params = dict(params or {})
@@ -299,27 +270,11 @@ class ZoomConnector(BaseConnection):
 
         return results
 
-    # ── Users ─────────────────────────────────────────────────────────
-
     @retry_zoom_operation
     def get_user(self, user_id: str = "me") -> Dict[str, Any]:
-        """
-        Get a user's profile.
-
-        Args:
-            user_id: User ID or email, or 'me' for the authenticated user
-
-        Returns:
-            User profile dict
-
-        Examples:
-            >>> user = connector.get_user("me")
-            >>> print(user["email"])
-        """
+        """Get a user's profile by ID or email, or 'me' for the authenticated user."""
         result = self._request("GET", f"/users/{user_id}")
         return result or {}
-
-    # ── Meetings ──────────────────────────────────────────────────────
 
     @retry_zoom_operation
     def list_meetings(
@@ -336,12 +291,6 @@ class ZoomConnector(BaseConnection):
             meeting_type: Type filter ('scheduled', 'live', 'upcoming',
                 'upcoming_meetings', 'previous_meetings')
             **kwargs: Additional query parameters
-
-        Returns:
-            List of meeting dicts
-
-        Examples:
-            >>> meetings = connector.list_meetings("me", meeting_type="previous_meetings")
         """
         params: Dict[str, Any] = {"type": meeting_type}
         params.update(kwargs)
@@ -353,18 +302,7 @@ class ZoomConnector(BaseConnection):
 
     @retry_zoom_operation
     def get_meeting(self, meeting_id: int) -> Dict[str, Any]:
-        """
-        Get details for a specific meeting.
-
-        Args:
-            meeting_id: The meeting ID
-
-        Returns:
-            Meeting details dict
-
-        Examples:
-            >>> meeting = connector.get_meeting(12345678901)
-        """
+        """Get details for one meeting."""
         result = self._request("GET", f"/meetings/{meeting_id}")
         return result or {}
 
@@ -373,25 +311,16 @@ class ZoomConnector(BaseConnection):
         self, meeting_id: str, **kwargs: Any
     ) -> List[Dict[str, Any]]:
         """
-        Get participants from a past meeting via the reports API.
-
-        This is the primary method for pulling attendee lists from completed
-        meetings. Returns detailed participant info including name, email,
-        join/leave times, and duration.
+        Get the attendee list of a past meeting, from the reports API.
 
         Args:
-            meeting_id: The meeting ID or UUID. Double-encode UUIDs that
-                start with '/' or contain '//'.
+            meeting_id: The meeting ID or UUID. Double-encode a UUID that starts
+                with '/' or contains '//'; this method does not do it for you.
             **kwargs: Additional query parameters
 
         Returns:
             List of participant dicts with keys like 'name', 'user_email',
             'join_time', 'leave_time', 'duration'
-
-        Examples:
-            >>> participants = connector.get_past_meeting_participants("12345678901")
-            >>> for p in participants:
-            ...     print(p["name"], p["user_email"], p["duration"])
         """
         params: Dict[str, Any] = {}
         params.update(kwargs)
@@ -401,25 +330,11 @@ class ZoomConnector(BaseConnection):
             resource_key="participants",
         )
 
-    # ── Webinars ──────────────────────────────────────────────────────
-
     @retry_zoom_operation
     def list_webinars(
         self, user_id: str = "me", **kwargs: Any
     ) -> List[Dict[str, Any]]:
-        """
-        List webinars for a user.
-
-        Args:
-            user_id: User ID or email, or 'me'
-            **kwargs: Additional query parameters
-
-        Returns:
-            List of webinar dicts
-
-        Examples:
-            >>> webinars = connector.list_webinars("me")
-        """
+        """List webinars for a user (ID, email, or 'me')."""
         params: Dict[str, Any] = {}
         params.update(kwargs)
         return self._paginate(
@@ -430,18 +345,7 @@ class ZoomConnector(BaseConnection):
 
     @retry_zoom_operation
     def get_webinar(self, webinar_id: int) -> Dict[str, Any]:
-        """
-        Get details for a specific webinar.
-
-        Args:
-            webinar_id: The webinar ID
-
-        Returns:
-            Webinar details dict
-
-        Examples:
-            >>> webinar = connector.get_webinar(99887766554)
-        """
+        """Get details for one webinar."""
         result = self._request("GET", f"/webinars/{webinar_id}")
         return result or {}
 
@@ -459,11 +363,6 @@ class ZoomConnector(BaseConnection):
 
         Returns:
             List of registrant dicts with name, email, registration time, etc.
-
-        Examples:
-            >>> registrants = connector.get_webinar_registrants(99887766554)
-            >>> for r in registrants:
-            ...     print(r["first_name"], r["email"])
         """
         params: Dict[str, Any] = {"status": status}
         params.update(kwargs)
@@ -478,11 +377,7 @@ class ZoomConnector(BaseConnection):
         self, webinar_id: str, **kwargs: Any
     ) -> List[Dict[str, Any]]:
         """
-        Get participants/attendees from a past webinar via the reports API.
-
-        This is the primary method for pulling attendee lists from completed
-        webinars. Returns detailed participant info including name, email,
-        join/leave times, and duration.
+        Get the attendee list of a past webinar, from the reports API.
 
         Args:
             webinar_id: The webinar ID or UUID
@@ -491,11 +386,6 @@ class ZoomConnector(BaseConnection):
         Returns:
             List of participant dicts with keys like 'name', 'user_email',
             'join_time', 'leave_time', 'duration'
-
-        Examples:
-            >>> attendees = connector.get_past_webinar_participants("99887766554")
-            >>> for a in attendees:
-            ...     print(a["name"], a["user_email"], a["duration"])
         """
         params: Dict[str, Any] = {}
         params.update(kwargs)
@@ -515,12 +405,6 @@ class ZoomConnector(BaseConnection):
         Args:
             webinar_id: The webinar UUID
             **kwargs: Additional query parameters
-
-        Returns:
-            List of absentee registrant dicts
-
-        Examples:
-            >>> absentees = connector.get_webinar_absentees("abc123-uuid")
         """
         params: Dict[str, Any] = {}
         params.update(kwargs)
@@ -529,8 +413,6 @@ class ZoomConnector(BaseConnection):
             params=params,
             resource_key="registrants",
         )
-
-    # ── Meeting registrants ───────────────────────────────────────────
 
     @retry_zoom_operation
     def get_meeting_registrants(
@@ -543,12 +425,6 @@ class ZoomConnector(BaseConnection):
             meeting_id: The meeting ID
             status: Filter by status ('pending', 'approved', 'denied')
             **kwargs: Additional query parameters
-
-        Returns:
-            List of registrant dicts
-
-        Examples:
-            >>> registrants = connector.get_meeting_registrants(12345678901)
         """
         params: Dict[str, Any] = {"status": status}
         params.update(kwargs)

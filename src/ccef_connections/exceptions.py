@@ -1,9 +1,4 @@
-"""
-Custom exceptions for CCEF connections library.
-
-This module defines a hierarchy of exceptions used throughout the library
-to provide clear, actionable error messages for connection failures.
-"""
+"""Exceptions raised by the connectors. All derive from CCEFConnectionError."""
 
 from typing import Optional
 
@@ -15,7 +10,7 @@ class CCEFConnectionError(Exception):
 
 
 class CredentialError(CCEFConnectionError):
-    """Raised when credentials are missing or invalid."""
+    """Raised when a credential or connection setting is missing or malformed."""
 
     pass
 
@@ -35,22 +30,21 @@ class ConnectionError(CCEFConnectionError):
 
 
 class AuthenticationError(CCEFConnectionError):
-    """Raised when authentication fails due to invalid credentials."""
+    """Raised when the service rejects the credentials, or they lack a permission."""
 
     pass
 
 
 class RateLimitError(CCEFConnectionError):
-    """Raised when an API rate limit is exceeded."""
+    """
+    Raised when an API rate limit is exceeded.
+
+    ``retry_after`` is the number of seconds to wait before retrying, or None if the
+    connector does not know.
+    """
 
     def __init__(self, message: str, retry_after: int = None) -> None:
-        """
-        Initialize RateLimitError.
-
-        Args:
-            message: Error message
-            retry_after: Seconds to wait before retrying (if provided by API)
-        """
+        """Set the message and ``retry_after`` (seconds)."""
         super().__init__(message)
         self.retry_after = retry_after
 
@@ -62,12 +56,12 @@ class ConfigurationError(CCEFConnectionError):
 
 
 class QueryError(CCEFConnectionError):
-    """Raised when a query fails (BigQuery or Airtable)."""
+    """Raised when a query fails (BigQuery or Snowflake)."""
 
     pass
 
 
 class WriteError(CCEFConnectionError):
-    """Raised when a write operation fails (BigQuery or Airtable)."""
+    """Raised when a write fails or is refused (BigQuery, GitHub, Render or SFTP)."""
 
     pass

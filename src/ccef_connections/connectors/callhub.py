@@ -1,51 +1,38 @@
 """
-CallHub connector for CCEF connections library.
+CallHub connector (P2P texting / call center platform).
 
-REST client for CallHub (P2P texting / call center platform): contact lists
-("phonebooks"), CSV bulk import into a phonebook, contact-field catalogue,
-custom fields, do-not-contact (DNC) entries, tags, and read-only listings of
-P2P campaigns, agents and teams. Campaign start/stop is deliberately absent:
-several CallHub status changes text or call real people.
+Covers contact lists ("phonebooks"), CSV bulk import into a phonebook, the
+contact-field catalogue, custom fields, and read-only listings of do-not-contact
+(DNC) entries, tags, P2P campaigns, agents and teams. Campaign start/stop is left out
+on purpose: several CallHub status changes text or call real people.
 
-Behaviors confirmed live against CC's account on 2026-10-15 (callhub-setup
-project; fabricated rows, cleaned up afterwards). The load-bearing gotchas:
+What a caller must know:
 
-- **The host is per account.** ``api.callhub.io`` is deprecated (403
-  "Endpoint is deprecated"); each account is pinned to a regional host shown
-  in Settings → API Key → API Domain (CC: ``https://api-na1.callhub.io``).
-  It rides in the credential JSON as ``api_domain``.
-- Auth is ``Authorization: Token <key>``. A bad/missing key is a **403**,
-  not a 401.
-- **bulk_create always skips the first CSV row** as a header — a headerless
-  file silently loses its first contact. :meth:`bulk_create_contacts`
-  writes a header row for you when given ``rows``.
-- ``mapping`` must be a JSON *string* of ``{"<field id>": "<column index>"}``
-  with string values. The field ids are the ones from
-  ``GET /v1/contacts/fields/`` (built-ins 0–18; **16 = Tags**, a
-  comma-separated cell that creates tags on the fly; **17 = Agent
-  Username**). A custom field has a *different* id in that catalogue (e.g.
-  ``19``) than its own ``/v1/custom_fields/`` id (e.g. ``30178``) — map with
-  the catalogue id. Contact reads return ``custom_fields`` as a JSON
-  *string* keyed by the ``/custom_fields/`` id.
-- bulk_create now returns a ``job_id`` but there is still no status
-  endpoint; completion is visible only as ``numbers_count`` rising. Tiny
-  files landed in ~10 s.
-- A phone already in the target phonebook is **replaced**, not added: the
-  phonebook ends up pointing at a new contact and the old contact is
-  orphaned in the account. Contacts are **not** deduplicated account-wide
-  (the same number can exist as several contacts).
-- Throttle: an immediate second bulk_create got 429 ``Retry-After: 60``
-  with ``{"detail": "Request was throttled. Expected available in 60
-  seconds."}``. Published limits: bulk_create 1/min, 5/hour, 100/day;
-  GET 2/s, 10,800/day; POST 1/s, 7,200/day; 20/s overall.
-- IDs are 64-bit snowflakes; this client returns them as **strings**
-  (``pk_str`` or parsed from ``url``) so nothing downstream floats them.
-- ``GET /v1/contacts/fields/`` answers JSON labelled ``text/html``;
-  ``/v1/custom_fields/`` is a bare list; ``page_size=1000`` is honoured.
+- **The host is per account.** ``api.callhub.io`` is deprecated (403); each account
+  has a regional host, shown in Settings → API Key → API Domain (CC:
+  ``https://api-na1.callhub.io``). It goes in the credential JSON as ``api_domain``.
+- A bad or missing key is a **403**, not a 401.
+- **bulk_create always skips the first CSV row** as a header, so a headerless file
+  silently loses its first contact.
+- **Custom fields have two ids.** Map an import with the id from
+  ``GET /v1/contacts/fields/`` (e.g. ``19``), not the field's own
+  ``/v1/custom_fields/`` id (e.g. ``30178``). Contact reads return ``custom_fields``
+  as a JSON *string* keyed by the ``/custom_fields/`` id.
+- Mapping field **16 is Tags**, a comma-separated cell that creates tags on the fly.
+  Field **17 is Agent Username**.
+- bulk_create returns a ``job_id``, but there is no status endpoint. The only sign that
+  an import has finished is ``numbers_count`` rising.
+- A phone already in the target phonebook is **replaced**, not added: the phonebook
+  points at a new contact, and the old one stays in the account as an orphan.
+  Contacts are **not** deduplicated account-wide.
+- Published limits: bulk_create 1/min, 5/hour, 100/day; GET 2/s, 10,800/day;
+  POST 1/s, 7,200/day; 20/s overall.
+- IDs are 64-bit integers, which lose digits if something downstream turns them into
+  floats. Use :func:`callhub_id` to get them as strings.
 - P2P *drafts* do not appear in ``/v1/p2p_campaigns/``.
 
-No documented per-file row cap exists for bulk_create; the UI's import
-dialog states a 100 MB file maximum (taken as the presumptive API cap).
+No per-file row cap is documented for bulk_create. CallHub's import dialog states a
+100 MB file maximum, which probably applies to the API too.
 """
 
 import csv
@@ -95,8 +82,8 @@ def callhub_id(obj: Dict[str, Any]) -> str:
     """
     Return a CallHub object's id as a string.
 
-    Prefers ``pk_str``; falls back to ``id``, then to the last path segment of
-    ``url`` (DNC lists/entries and some list rows carry no ``id``).
+    Uses ``pk_str``, then ``id``, then the last path segment of ``url``, because DNC
+    lists/entries and some list rows carry no ``id``.
     """
     if obj.get("pk_str"):
         return str(obj["pk_str"])
@@ -110,6 +97,9 @@ def callhub_id(obj: Dict[str, Any]) -> str:
 class CallHubConnector(BaseConnection):
     """
     CallHub connector for contact-list loading and account reads.
+
+    Reads ``CALLHUB_API_KEY_PASSWORD``: ``{"api_key": "...", "api_domain": "..."}``,
+    or the bare key, which assumes the ``api-na1`` host.
 
     Examples:
         >>> with CallHubConnector() as ch:
@@ -133,16 +123,16 @@ class CallHubConnector(BaseConnection):
         timeout: float = 60.0,
     ) -> None:
         """
-        Initialize the CallHub connector.
-
         Args:
             api_domain: Account API host; overrides the credential's
-                ``api_domain`` (Settings → API Key → API Domain)
-            read_interval: Client-side floor between GETs (limit 2/s)
-            write_interval: Floor between POST/PUT/PATCH/DELETE (limit 1/s)
-            bulk_interval: Floor between bulk_create calls. The published
-                limit is 1/min; exactly 60 s has been seen to trip it.
-            bulk_per_hour: bulk_create calls allowed per rolling hour
+                ``api_domain``
+            read_interval: Minimum seconds between GETs (limit 2/s)
+            write_interval: Minimum seconds between POST/PUT/PATCH/DELETE
+                (limit 1/s)
+            bulk_interval: Minimum seconds between bulk_create calls. The
+                published limit is 1/min, but exactly 60 s can trip it.
+            bulk_per_hour: bulk_create calls allowed per rolling hour. The next
+                one sleeps until the hour allows it, which can be most of an hour.
             timeout: Per-request timeout in seconds
         """
         super().__init__()
@@ -156,11 +146,10 @@ class CallHubConnector(BaseConnection):
         self._timeout = timeout
         self._session: Optional[requests.Session] = None
 
-    # -- connection -------------------------------------------------------------
-
     def connect(self) -> None:
         """
-        Load the API key and resolve the account host.
+        Load the API key and resolve the account host. Makes no API call, so a bad
+        key is not detected here.
 
         Raises:
             CredentialError: If CALLHUB_API_KEY_PASSWORD is missing/malformed
@@ -205,7 +194,7 @@ class CallHubConnector(BaseConnection):
         self._is_connected = False
 
     def health_check(self) -> bool:
-        """Cheap authenticated read of ``/v1/users/``."""
+        """Return True if connected and a read of ``/v1/users/`` succeeds."""
         if not self._is_connected:
             return False
         try:
@@ -214,10 +203,8 @@ class CallHubConnector(BaseConnection):
         except Exception:
             return False
 
-    # -- HTTP helpers -------------------------------------------------------------
-
     def _pace(self, bucket: str) -> None:
-        """Sleep to respect the per-bucket floor (and the bulk hourly window)."""
+        """Sleep to respect the bucket's minimum interval (and the bulk hourly window)."""
         now = time.monotonic()
         if bucket == "bulk" and self._bulk_per_hour > 0:
             while self._bulk_history and now - self._bulk_history[0] >= 3600:
@@ -269,10 +256,13 @@ class CallHubConnector(BaseConnection):
         bucket: Optional[str] = None,
     ) -> Any:
         """
-        Central HTTP method with pacing and error mapping.
+        Send one paced request, connecting first if needed.
+
+        ``bucket`` picks the pacing ('read', 'write' or 'bulk'); it defaults to the
+        one for the method.
 
         Returns:
-            Parsed JSON (dict or list), or None for 204
+            Parsed JSON (dict or list), or None for 204 or an empty body
 
         Raises:
             AuthenticationError: 403 with an auth detail (CallHub never 401s)
@@ -336,9 +326,9 @@ class CallHubConnector(BaseConnection):
         page_size: int = 1000, limit: Optional[int] = None,
     ) -> Iterator[Dict[str, Any]]:
         """
-        Yield results across pages, following ``next`` re-based onto our host.
+        Yield results across pages, following ``next`` on our own host.
 
-        Accepts bare-list responses as a single page. ``limit`` caps items.
+        A bare-list response counts as a single page. ``limit`` caps items.
         """
         q = dict(params or {})
         q.setdefault("page_size", page_size)
@@ -356,13 +346,9 @@ class CallHubConnector(BaseConnection):
                 return
             body = self._get(self._path(nxt))
 
-    # -- account ----------------------------------------------------------------------
-
     def get_users(self) -> List[Dict[str, Any]]:
-        """Return the account user rows (cheap auth check)."""
+        """Return the account's user rows."""
         return list(self._paginate("/v1/users/"))
-
-    # -- phonebooks (UI: "Contact Lists") ---------------------------------------------
 
     def list_phonebooks(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """List contact lists. ``count`` on each row is a URL, not a number."""
@@ -376,12 +362,12 @@ class CallHubConnector(BaseConnection):
         return hits[0] if hits else None
 
     def get_phonebook(self, phonebook_id: str) -> Dict[str, Any]:
-        """Retrieve one phonebook."""
+        """Get one phonebook."""
         return self._get(f"/v1/phonebooks/{phonebook_id}/")
 
     @retry_callhub_operation
     def create_phonebook(self, name: str, description: str = "") -> Dict[str, Any]:
-        """Create a phonebook. Use :func:`callhub_id` on the result."""
+        """Create a phonebook. Get its id with :func:`callhub_id`."""
         return self._request(
             "POST", "/v1/phonebooks/", json_body={"name": name, "description": description}
         )
@@ -393,7 +379,7 @@ class CallHubConnector(BaseConnection):
 
     def phonebook_count(self, phonebook_id: str) -> Dict[str, int]:
         """
-        Return ``{"phonenumber_count", "mobilenumber_count"}`` — the only
+        Return ``{"phonenumber_count", "mobilenumber_count"}``, the only
         signal that a bulk import has landed.
         """
         body = self._get(f"/v1/phonebooks/{phonebook_id}/numbers_count/")
@@ -402,17 +388,15 @@ class CallHubConnector(BaseConnection):
     def iter_phonebook_contacts(
         self, phonebook_id: str, limit: Optional[int] = None
     ) -> Iterator[Dict[str, Any]]:
-        """Yield the contacts in a phonebook (row-level PII — don't log)."""
+        """Yield the contacts in a phonebook (row-level PII; don't log)."""
         return self._paginate(f"/v1/phonebooks/{phonebook_id}/contacts/", limit=limit)
-
-    # -- contact fields / custom fields --------------------------------------------------
 
     def list_contact_fields(self) -> List[Dict[str, Any]]:
         """
         The import-mapping catalogue: ``[{"id": 0, "name": "Calling Number*"}, ...]``.
 
-        Custom fields appear here with their *mapping* id, which differs from
-        their ``/v1/custom_fields/`` id.
+        A custom field's id here is its *mapping* id, which differs from its
+        ``/v1/custom_fields/`` id.
         """
         return list(self._paginate("/v1/contacts/fields/"))
 
@@ -441,8 +425,6 @@ class CallHubConnector(BaseConnection):
             body["choice"] = list(choices)
         return self._request("POST", "/v1/custom_fields/", json_body=body)
 
-    # -- bulk import ---------------------------------------------------------------------
-
     @staticmethod
     def rows_to_csv(header: Sequence[str], rows: Iterable[Sequence[Any]]) -> bytes:
         """Serialise rows to CSV bytes in memory (header first, since row 1 is skipped)."""
@@ -467,24 +449,30 @@ class CallHubConnector(BaseConnection):
         """
         Queue a CSV import into an existing phonebook.
 
-        Paced to ``bulk_interval`` and ``bulk_per_hour``; a 429 is retried
-        (the request is rejected before processing, so a replay is safe). Any
-        other failure is not replayed — the import may already be queued.
+        The call sleeps as needed to respect ``bulk_interval`` and
+        ``bulk_per_hour``. A 429 is retried, because CallHub rejected the request
+        before processing it. Don't blindly retry any other failure: the import may
+        already be queued.
 
         Args:
             phonebook_id: Target phonebook id
-            mapping: ``{field id: column index}`` using ``/v1/contacts/fields/``
-                ids. Map the phone column to both "0" and "1" or the contacts
-                can't be texted. Values are stringified for you.
-            rows: Data rows (a header row is written from ``header``)
+            mapping: ``{field id: column index}``, with ids from
+                :meth:`list_contact_fields` and columns counted from 0. Map the
+                phone column to both "0" and "1", or the contacts can't be texted.
+            rows: Data rows, without a header. ⚠ Pass a list, not a generator: a
+                retry after a 429 reads ``rows`` again.
             header: Column names for ``rows`` (required with ``rows``)
             csv_bytes: Pre-built CSV **including a header row** (alternative
-                to ``rows``) — CallHub always drops the first row
-            country_iso: Country for every number (``country_choice=custom``)
-            filename: Multipart filename (no spaces)
+                to ``rows``); CallHub always drops the first row
+            country_iso: Country for every number
+            filename: Multipart filename (spaces become underscores)
 
         Returns:
             Ack dict, e.g. ``{"message": "...", "job_id": "..."}``
+
+        Raises:
+            ConfigurationError: If not exactly one of ``rows`` and ``csv_bytes`` is
+                given, ``header`` is missing, or ``mapping`` has no phone column
         """
         if (rows is None) == (csv_bytes is None):
             raise ConfigurationError("Pass exactly one of rows or csv_bytes")
@@ -516,16 +504,18 @@ class CallHubConnector(BaseConnection):
         """
         Poll ``numbers_count`` until it reaches ``expected``.
 
-        Invalid or replaced (already-in-phonebook) numbers mean the count may
-        stop short, so this also returns once the count has not moved for
-        ``stall_after`` seconds after it last changed.
+        The count can stop short, because invalid numbers and ones already in the
+        phonebook don't add to it. So this also returns, with a logged warning, once
+        a nonzero count has not moved for ``stall_after`` seconds. Compare the result
+        with ``expected``.
 
         Args:
             phonebook_id: Phonebook being loaded
-            expected: Total phone count expected when the import finishes
+            expected: Total phone count expected when the import finishes,
+                including numbers already in the phonebook
             timeout: Hard ceiling in seconds
             poll_interval: Seconds between polls
-            stall_after: Return early if the count is flat this long
+            stall_after: Seconds without change before giving up
 
         Returns:
             The final ``phonenumber_count``
@@ -555,8 +545,6 @@ class CallHubConnector(BaseConnection):
                 )
             time.sleep(poll_interval)
 
-    # -- DNC / tags / campaigns / agents (read-only) ---------------------------------------
-
     def list_dnc_lists(self) -> List[Dict[str, Any]]:
         """DNC lists (no ``id`` field; use :func:`callhub_id`)."""
         return list(self._paginate("/v1/dnc_lists/"))
@@ -566,7 +554,7 @@ class CallHubConnector(BaseConnection):
         return self._paginate("/v1/dnc_contacts/")
 
     def dnc_phone_set(self) -> set:
-        """All DNC phone numbers as 10-digit strings (US), for suppression."""
+        """All DNC phone numbers as 10-digit US strings, for suppression. Skips others."""
         out = set()
         for e in self.iter_dnc_contacts():
             digits = re.sub(r"\D", "", str(e.get("phone_number") or ""))

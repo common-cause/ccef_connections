@@ -1,9 +1,4 @@
-"""
-BigQuery connector for CCEF connections library.
-
-This module provides both READ and WRITE access to Google BigQuery for
-data warehouse operations using service account authentication.
-"""
+"""BigQuery connector for reading and writing, using a service account."""
 
 import logging
 from typing import Any, Dict, List, Optional, Literal
@@ -18,15 +13,11 @@ from ..exceptions import ConnectionError, CredentialError, QueryError, WriteErro
 
 logger = logging.getLogger(__name__)
 
-# Type for write disposition
 WriteDisposition = Literal["append", "replace", "fail_if_exists"]
 
-# OAuth scopes requested for the service-account credential. The Drive scope is
-# required to query BigQuery external tables backed by Google Sheets / Drive
-# (e.g. the actionnetwork_views source-definition override sheets); without it,
-# such queries fail with "Permission denied while getting Drive credentials".
-# A service-account credential created without explicit scopes only carries the
-# default cloud-platform scope, which does not cover Drive federation.
+# The Drive scope is needed to query external tables backed by Google Sheets.
+# Without it they fail with "Permission denied while getting Drive credentials",
+# and the default cloud-platform scope does not cover it.
 BIGQUERY_SCOPES = [
     "https://www.googleapis.com/auth/bigquery",
     "https://www.googleapis.com/auth/drive",
@@ -35,23 +26,17 @@ BIGQUERY_SCOPES = [
 
 class BigQueryConnector(BaseConnection):
     """
-    BigQuery connector for data warehouse operations.
+    BigQuery connector: queries, DML, streaming inserts and DataFrame loads.
 
-    This connector provides both read (query) and write (insert, load) operations
-    for BigQuery with service account authentication.
+    Methods connect on first use. Table IDs are 'dataset.table', which uses the
+    connector's project, or 'project.dataset.table'.
 
     Examples:
         >>> connector = BigQueryConnector(project_id='your-project')
-        >>>
-        >>> # Query data
         >>> results = connector.query("SELECT * FROM dataset.table LIMIT 10")
+        >>> connector.insert_rows('dataset.table', [{'col1': 'val1', 'col2': 'val2'}])
         >>>
-        >>> # Insert rows
-        >>> rows = [{'col1': 'val1', 'col2': 'val2'}]
-        >>> connector.insert_rows('dataset.table', rows)
-        >>>
-        >>> # Load from DataFrame (requires pandas)
-        >>> import pandas as pd
+        >>> # Needs the [pandas] extra
         >>> df = pd.DataFrame({'col1': [1, 2, 3], 'col2': ['a', 'b', 'c']})
         >>> connector.load_dataframe(df, 'dataset.table', if_exists='append')
     """
@@ -62,15 +47,12 @@ class BigQueryConnector(BaseConnection):
         credential_name: str = "BIGQUERY_CREDENTIALS",
     ) -> None:
         """
-        Initialize the BigQuery connector.
-
         Args:
-            project_id: GCP project ID (optional, can be specified in credentials)
+            project_id: GCP project ID. Defaults to the credential's own project.
             credential_name: Service-account credential to use, without the
-                ``_PASSWORD`` suffix. Defaults to ``BIGQUERY_CREDENTIALS``. Pass
-                another name (e.g. ``BIGQUERY_CC_CREDENTIALS``) to connect as a
-                second service account, such as one that can write to a
-                different GCP project.
+                ``_PASSWORD`` suffix. Pass another name (e.g.
+                ``BIGQUERY_CC_CREDENTIALS``) to connect as a second service
+                account, such as one that can write to a different GCP project.
         """
         super().__init__()
         self._project_id = project_id
@@ -79,24 +61,22 @@ class BigQueryConnector(BaseConnection):
 
     def connect(self) -> None:
         """
-        Establish connection to BigQuery using service account credentials.
+        Build the BigQuery client from the service account credentials.
 
         Raises:
-            CredentialError: If BigQuery credentials are missing or invalid
-            ConnectionError: If connection fails
+            CredentialError: If the credentials are missing or invalid, or no
+                project ID is available
+            ConnectionError: If anything else fails
         """
         try:
             creds_dict = self._credential_manager.get_bigquery_credentials(
                 self._credential_name
             )
 
-            # Create credentials from service account info. Request the Drive
-            # scope too so Google-Sheets-backed external tables are queryable.
             self._credentials = Credentials.from_service_account_info(
                 creds_dict, scopes=BIGQUERY_SCOPES
             )
 
-            # Use project_id from credentials if not provided
             if self._project_id is None:
                 self._project_id = creds_dict.get("project_id")
 
@@ -105,7 +85,6 @@ class BigQueryConnector(BaseConnection):
                     "Project ID must be provided either in constructor or credentials"
                 )
 
-            # Create BigQuery client
             self._client = bigquery.Client(
                 credentials=self._credentials, project=self._project_id
             )
@@ -119,7 +98,6 @@ class BigQueryConnector(BaseConnection):
             raise ConnectionError(f"Failed to connect to BigQuery: {str(e)}") from e
 
     def disconnect(self) -> None:
-        """Close the BigQuery connection."""
         if self._client:
             self._client.close()
         self._client = None
@@ -128,12 +106,7 @@ class BigQueryConnector(BaseConnection):
         logger.debug("Disconnected from BigQuery")
 
     def health_check(self) -> bool:
-        """
-        Check if the BigQuery connection is healthy.
-
-        Returns:
-            True if connected and client exists, False otherwise
-        """
+        """Whether a client exists. Makes no API call."""
         return self._is_connected and self._client is not None
 
     @retry_google_operation
@@ -144,24 +117,20 @@ class BigQueryConnector(BaseConnection):
         timeout: Optional[float] = None,
     ) -> bigquery.table.RowIterator:
         """
-        Execute a SQL query.
+        Run a SQL query and wait for it to finish.
 
         Args:
             sql: SQL query string
-            params: Optional query parameters for parameterized queries
-            timeout: Query timeout in seconds
+            params: BigQuery query parameters, e.g.
+                ``[bigquery.ScalarQueryParameter("state", "STRING", "PA")]``
+            timeout: Seconds to wait for the HTTP request that starts the query.
+                It does not limit how long the query runs.
 
         Returns:
-            RowIterator with query results
+            RowIterator with query results; read a row as ``row['column_name']``
 
         Raises:
-            QueryError: If query execution fails
-
-        Examples:
-            >>> connector = BigQueryConnector(project_id='your-project')
-            >>> results = connector.query("SELECT * FROM dataset.table LIMIT 10")
-            >>> for row in results:
-            ...     print(row['column_name'])
+            QueryError: If the query fails
         """
         if not self._is_connected or self._client is None:
             self.connect()
@@ -192,27 +161,15 @@ class BigQueryConnector(BaseConnection):
         timeout: Optional[float] = None,
     ) -> Any:
         """
-        Execute a SQL query and return results as a pandas DataFrame.
+        Run a SQL query and return the results as a pandas DataFrame.
 
-        Args:
-            sql: SQL query string
-            params: Optional query parameters
-            timeout: Query timeout in seconds
-
-        Returns:
-            pandas DataFrame with query results
+        Arguments are as in :meth:`query`.
 
         Raises:
-            QueryError: If query execution fails
+            QueryError: If the query fails
             ImportError: If pandas is not installed
-
-        Examples:
-            >>> connector = BigQueryConnector(project_id='your-project')
-            >>> df = connector.query_to_dataframe("SELECT * FROM dataset.table")
-            >>> print(df.head())
         """
-        # Availability probe only — the conversion below goes through
-        # results.to_dataframe(), so `pd` itself is intentionally unused.
+        # Only checks that pandas is installed; to_dataframe() below uses it.
         try:
             import pandas as pd  # noqa: F401
         except ImportError:
@@ -222,12 +179,10 @@ class BigQueryConnector(BaseConnection):
             )
 
         results = self.query(sql, params, timeout)
-        # REST, never the BigQuery Storage Read API. If google-cloud-bigquery-
-        # storage is installed, to_dataframe() would otherwise switch to gRPC,
-        # whose bundled BoringSSL offers ONLY P-256 key exchange (measured
-        # 2026-12-03) -- the curve NSA's PQC advisory is read as calling out.
-        # REST goes through the stdlib ssl module, which negotiates the
-        # post-quantum hybrid once the interpreter carries OpenSSL >= 3.5.
+        # Use REST, never the BigQuery Storage Read API, which to_dataframe()
+        # would pick if google-cloud-bigquery-storage is installed. Its gRPC
+        # library offers only P-256 key exchange. REST uses the stdlib ssl module,
+        # which negotiates post-quantum hybrid TLS with OpenSSL >= 3.5.
         df = results.to_dataframe(create_bqstorage_client=False)
         logger.debug(f"Converted query results to DataFrame: {len(df)} rows")
         return df
@@ -237,9 +192,6 @@ class BigQueryConnector(BaseConnection):
         """
         Check if a table exists.
 
-        Args:
-            table_id: Table ID in format 'dataset.table' or 'project.dataset.table'
-
         Returns:
             True if the table exists, False if BigQuery says it does not
 
@@ -247,11 +199,6 @@ class BigQueryConnector(BaseConnection):
             Exception: The client's own error for anything but "not found" (no
                 permission, timeout, expired login). Callers create or overwrite a
                 table on False, so "could not tell" must not return it.
-
-        Examples:
-            >>> connector = BigQueryConnector(project_id='your-project')
-            >>> if connector.table_exists('dataset.table'):
-            ...     print("Table exists")
         """
         if not self._is_connected or self._client is None:
             self.connect()
@@ -273,22 +220,17 @@ class BigQueryConnector(BaseConnection):
         self, table_id: str, rows: List[Dict[str, Any]]
     ) -> None:
         """
-        Insert rows into a table using streaming insert.
+        Insert rows with a streaming insert.
+
+        For batch jobs, where waiting out a transient failure is fine. In a
+        request handler use :meth:`stream_rows`.
 
         Args:
-            table_id: Table ID in format 'dataset.table' or 'project.dataset.table'
-            rows: List of dictionaries representing rows to insert
+            table_id: 'dataset.table' or 'project.dataset.table'; must exist
+            rows: One dict per row, keyed by column name
 
         Raises:
-            WriteError: If insert fails
-
-        Examples:
-            >>> connector = BigQueryConnector(project_id='your-project')
-            >>> rows = [
-            ...     {'name': 'John', 'age': 30, 'city': 'NYC'},
-            ...     {'name': 'Jane', 'age': 25, 'city': 'LA'},
-            ... ]
-            >>> connector.insert_rows('dataset.users', rows)
+            WriteError: If the insert fails or BigQuery rejects any row
         """
         if not self._is_connected or self._client is None:
             self.connect()
@@ -320,35 +262,22 @@ class BigQueryConnector(BaseConnection):
         timeout: float = 10.0,
     ) -> None:
         """
-        Streaming insert with a hard time bound and NO retries.
+        Streaming insert with a time limit and no retries, for webhook receivers.
 
-        The webhook-receiver primitive, deliberately different from
-        :meth:`insert_rows`:
-
-        - **Time-bounded.** An unbounded ``insert_rows_json`` can hang
-          indefinitely; in a receiver that means a wedged request thread.
-          (Render incident, action_network_webhooks 2026-08-07: hung inserts
-          consumed the whole 20-thread pool in ~1 minute of blast traffic and
-          silently stalled all processing.)
-        - **No retry wrapper.** ``insert_rows`` retries 5× with backoff up to
-          60 s, which is minutes of hang inside a synchronous request handler.
-          A receiver whose sender retries on non-2xx (Tatango: 10 retries)
-          should fail fast and let the sender own durability.
-        - **No ``get_table`` round-trip.** Inserts against the table reference
-          string directly, halving the API calls per event.
-
-        Use :meth:`insert_rows` for batch/back-office writes where waiting is
-        fine and transient failures should be absorbed.
+        :meth:`insert_rows` sets no timeout, and the BigQuery client retries it
+        for up to ten minutes. In a receiver that holds a request thread, and
+        enough of them stall the service. This fails fast so the sender's own
+        retries provide the durability. It also skips the ``get_table`` call
+        that ``insert_rows`` makes each time.
 
         Args:
             table_id: 'dataset.table' or 'project.dataset.table'
-            rows: List of dicts to insert
-            timeout: Hard deadline in seconds for the insert call
+            rows: One dict per row, keyed by column name
+            timeout: Timeout in seconds for the insert request
 
         Raises:
             WriteError: If the insert fails, times out, or BigQuery returns
-                per-row errors. Callers should surface this as a non-2xx so
-                the sender retries.
+                per-row errors. Answer with a non-2xx so the sender retries.
 
         Examples:
             >>> try:
@@ -385,25 +314,20 @@ class BigQueryConnector(BaseConnection):
         if_exists: WriteDisposition = "append",
     ) -> None:
         """
-        Load a pandas DataFrame into a BigQuery table.
+        Load a pandas DataFrame into a BigQuery table and wait for the job.
 
         Args:
             df: pandas DataFrame to load
-            table_id: Table ID in format 'dataset.table' or 'project.dataset.table'
-            if_exists: What to do if table exists: 'append', 'replace', 'fail_if_exists'
+            table_id: 'dataset.table' or 'project.dataset.table'
+            if_exists: 'append'; 'replace', which erases the table's existing
+                rows; or 'fail_if_exists', which fails only if the table
+                already contains data
 
         Raises:
-            WriteError: If load fails
+            WriteError: If the load fails
             ImportError: If pandas is not installed
-
-        Examples:
-            >>> import pandas as pd
-            >>> connector = BigQueryConnector(project_id='your-project')
-            >>> df = pd.DataFrame({'col1': [1, 2, 3], 'col2': ['a', 'b', 'c']})
-            >>> connector.load_dataframe(df, 'dataset.table', if_exists='append')
         """
-        # Availability probe only — the caller supplies the DataFrame, so `pd`
-        # itself is intentionally unused.
+        # Only checks that pandas is installed; the caller supplies the DataFrame.
         try:
             import pandas as pd  # noqa: F401
         except ImportError:
@@ -421,7 +345,6 @@ class BigQueryConnector(BaseConnection):
         try:
             full_table_id = self._get_full_table_id(table_id)
 
-            # Convert if_exists to BigQuery write disposition
             write_disposition_map = {
                 "append": bigquery.WriteDisposition.WRITE_APPEND,
                 "replace": bigquery.WriteDisposition.WRITE_TRUNCATE,
@@ -445,23 +368,13 @@ class BigQueryConnector(BaseConnection):
     @retry_google_operation
     def execute_dml(self, sql: str) -> int:
         """
-        Execute a DML statement (UPDATE, DELETE, etc.).
-
-        Args:
-            sql: DML SQL statement
+        Run a DML statement (UPDATE, DELETE, etc.) and wait for it to finish.
 
         Returns:
             Number of affected rows
 
         Raises:
-            QueryError: If DML execution fails
-
-        Examples:
-            >>> connector = BigQueryConnector(project_id='your-project')
-            >>> rows_affected = connector.execute_dml(
-            ...     "UPDATE dataset.table SET status = 'processed' WHERE id = 123"
-            ... )
-            >>> print(f"Updated {rows_affected} rows")
+            QueryError: If the statement fails
         """
         if not self._is_connected or self._client is None:
             self.connect()
@@ -481,22 +394,13 @@ class BigQueryConnector(BaseConnection):
             raise QueryError(f"DML failed: {str(e)}") from e
 
     def _get_full_table_id(self, table_id: str) -> str:
-        """
-        Get full table ID including project.
-
-        Args:
-            table_id: Table ID (may or may not include project)
-
-        Returns:
-            Full table ID in format 'project.dataset.table'
-        """
+        """Add the connector's project to a 'dataset.table' ID."""
         parts = table_id.split(".")
         if len(parts) == 2:
-            # Add project if not present
             return f"{self._project_id}.{table_id}"
         return table_id
 
     @property
     def project_id(self) -> Optional[str]:
-        """Get the current project ID."""
+        """The GCP project in use; None until connected if it comes from the credential."""
         return self._project_id

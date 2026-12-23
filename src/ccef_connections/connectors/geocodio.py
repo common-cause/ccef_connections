@@ -1,13 +1,7 @@
 """
-Geocodio connector for CCEF connections library.
+Geocodio connector: forward and reverse geocoding with API v1.10.
 
-This module provides forward and reverse geocoding via the Geocodio API v1.10.
-Supports single-address lookups and batch operations (up to 10,000 addresses
-per request). Coverage: US and Canada (forward + reverse); Mexico (forward only).
-
-Authentication uses a plain API key passed as the ``api_key`` query parameter
-on every request. The key is read from the ``GEOCODIO_API_KEY_PASSWORD``
-environment variable.
+Covers the US and Canada in both directions, and Mexico forward only.
 """
 
 import logging
@@ -26,18 +20,20 @@ GEOCODIO_API_BASE = "https://api.geocod.io/v1.10"
 
 class GeocodioConnector(BaseConnection):
     """
-    Geocodio connector for forward and reverse geocoding.
+    Geocodio connector for single and batch geocoding, forward and reverse.
 
-    Provides single and batch geocoding against the Geocodio API v1.10.
-    Supports optional field appends (congressional districts, state
-    legislatures, census data, timezones, school districts, etc.).
+    The API key is read from ``GEOCODIO_API_KEY_PASSWORD`` (a plain string, not
+    JSON). Methods connect on first use.
 
-    The API key is read from the ``GEOCODIO_API_KEY_PASSWORD`` environment
-    variable (plain string, not JSON).
+    Every method takes ``fields``, a list of extra data to append to each
+    result: ``"cd"`` (congressional districts), ``"stateleg"`` (state
+    legislatures), ``"census"``, ``"timezone"``, ``"school"``, ``"zip4"``.
+
+    Every method raises RateLimitError on HTTP 429, after 5 attempts, and
+    ConnectionError if the request fails or Geocodio refuses it.
 
     Examples:
         >>> connector = GeocodioConnector()
-        >>> connector.connect()
         >>> result = connector.geocode("1600 Pennsylvania Ave NW, Washington, DC")
         >>> print(result["results"][0]["location"])
         {'lat': 38.89767, 'lng': -77.03655}
@@ -49,15 +45,12 @@ class GeocodioConnector(BaseConnection):
     """
 
     def __init__(self) -> None:
-        """Initialize the Geocodio connector."""
         super().__init__()
         self._api_key: Optional[str] = None
 
     def connect(self) -> None:
         """
-        Load the Geocodio API key and mark the connector as connected.
-
-        Does not make a live API call; key validity is verified on first use.
+        Load the API key. Makes no API call, so a bad key fails on first use.
 
         Raises:
             CredentialError: If ``GEOCODIO_API_KEY_PASSWORD`` is not set
@@ -68,10 +61,8 @@ class GeocodioConnector(BaseConnection):
             self._is_connected = True
             logger.info("Successfully connected to Geocodio")
         except CredentialError:
-            # Re-raised as-is: a missing credential is not a connection
-            # failure, and the two are sibling classes so wrapping meant
-            # `except CredentialError` could never fire. Matches the docstring
-            # above and SheetsConnector/BigQueryConnector/etc.
+            # Not wrapped: CredentialError and ConnectionError are siblings, so
+            # wrapping would hide this from callers that catch CredentialError.
             logger.error("Failed to connect to Geocodio: credentials missing")
             raise
         except Exception as e:
@@ -79,50 +70,28 @@ class GeocodioConnector(BaseConnection):
             raise ConnectionError(f"Failed to connect to Geocodio: {str(e)}") from e
 
     def disconnect(self) -> None:
-        """Clear the Geocodio API key and connection state."""
         self._api_key = None
         self._is_connected = False
         logger.debug("Disconnected from Geocodio")
 
     def health_check(self) -> bool:
-        """
-        Check whether the connector is connected and has a non-empty API key.
-
-        Returns:
-            True if connected with a valid-looking key, False otherwise.
-        """
+        """Whether an API key is loaded. Makes no API call."""
         return bool(self._is_connected and self._api_key)
 
-    # ── Internal helpers ──────────────────────────────────────────────
-
     def _ensure_connected(self) -> None:
-        """Auto-connect if not already connected."""
         if not self._is_connected:
             self.connect()
 
     def _base_params(self, fields: Optional[List[str]] = None) -> Dict[str, str]:
         """
-        Build base query parameters (api_key + optional fields).
+        Build the query parameters: ``api_key`` and any ``fields``.
 
-        Connects first if necessary. This ordering is load-bearing: every public
-        method builds its params *before* calling ``_request`` (which is where
-        ``_ensure_connected`` used to be reached first), so on a fresh connector
-        that had never been explicitly ``connect()``-ed, ``self._api_key`` was
-        still ``None`` when it was read here. ``requests`` silently *drops*
-        query parameters whose value is ``None``, so the request went out with
-        no ``api_key`` at all and Geocodio answered ``403 {"error": "Invalid API
-        key"}`` — pointing every investigation at the credential instead of the
-        call order. Callers that happened to call ``connect()`` or
-        ``health_check()`` first were unaffected, which is why this survived.
-
-        Args:
-            fields: Optional list of Geocodio field appends (e.g. ``["cd", "stateleg"]``)
-
-        Returns:
-            Dict of query parameters
+        Connects first. ``requests`` silently drops a parameter whose value is
+        None, so reading the key before connecting would send the request without
+        one, and Geocodio answers that with a misleading 403 "Invalid API key".
 
         Raises:
-            ConnectionError: If no API key is available after connecting.
+            ConnectionError: If no API key is available after connecting
         """
         self._ensure_connected()
         if not self._api_key:
@@ -144,16 +113,14 @@ class GeocodioConnector(BaseConnection):
         json_body: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
-        Make an authenticated request to the Geocodio API.
+        Make one request and return the parsed JSON.
 
         Args:
-            method: HTTP method (``"GET"`` or ``"POST"``)
-            endpoint: Path relative to base URL (e.g. ``"/geocode"``)
-            params: Query parameters (api_key is included automatically)
-            json_body: JSON request body for POST requests
-
-        Returns:
-            Parsed JSON response dict
+            method: ``"GET"`` or ``"POST"``
+            endpoint: Path relative to the base URL (e.g. ``"/geocode"``)
+            params: Query parameters from :meth:`_base_params`, which adds the
+                API key. This method does not add it.
+            json_body: JSON body for POST requests
 
         Raises:
             RateLimitError: On HTTP 429
@@ -187,8 +154,6 @@ class GeocodioConnector(BaseConnection):
 
         return resp.json()
 
-    # ── Forward geocoding ─────────────────────────────────────────────
-
     @retry_geocodio_operation
     def geocode(
         self,
@@ -200,25 +165,14 @@ class GeocodioConnector(BaseConnection):
         Geocode a single address (address → coordinates).
 
         Args:
-            address: Full address string to geocode
-            fields: Optional Geocodio field appends, e.g. ``["cd", "stateleg",
-                "census", "timezone", "school", "zip4"]``
-            limit: Maximum number of candidate results to return (default 1)
+            address: Full address on one line
+            fields: Extra data to append (see the class docstring)
+            limit: Maximum number of candidate results to return
 
         Returns:
-            Geocodio response dict with keys ``"input"`` and ``"results"``.
-            Each result in ``"results"`` contains ``"formatted_address"``,
-            ``"location"`` (``{"lat": ..., "lng": ...}``), ``"accuracy"``,
-            ``"accuracy_type"``, and ``"source"``.
-
-        Raises:
-            RateLimitError: If the account quota is exceeded
-            ConnectionError: If the request fails or the address is invalid
-
-        Examples:
-            >>> result = connector.geocode("1600 Pennsylvania Ave NW, DC")
-            >>> lat = result["results"][0]["location"]["lat"]
-            >>> lng = result["results"][0]["location"]["lng"]
+            Dict of ``"input"`` and ``"results"``. Each result has
+            ``"formatted_address"``, ``"location"`` (``{"lat": ..., "lng": ...}``),
+            ``"accuracy"``, ``"accuracy_type"`` and ``"source"``.
         """
         params = self._base_params(fields)
         params["q"] = address
@@ -236,34 +190,23 @@ class GeocodioConnector(BaseConnection):
         Geocode up to 10,000 addresses in a single request.
 
         Args:
-            addresses: Either a list of address strings, or a dict mapping
-                arbitrary keys to address strings. Using a dict lets you
-                correlate results back to your own identifiers.
-            fields: Optional Geocodio field appends
-            limit: Maximum candidate results per address (default 1)
+            addresses: A list of address strings, or a dict of your own keys to
+                address strings
+            fields: Extra data to append (see the class docstring)
+            limit: Maximum candidate results per address
 
         Returns:
-            Geocodio response dict with a ``"results"`` key. When
-            ``addresses`` is a list, results are indexed by position; when
-            it is a dict, results are keyed by your original keys. Each
-            value has ``"query"`` and ``"response"`` sub-keys.
-
-        Raises:
-            RateLimitError: If the account quota is exceeded
-            ConnectionError: If the request fails
+            Dict with a ``"results"`` key: a list in input order, or a dict with
+            your keys if you passed one. Each value has ``"query"`` and
+            ``"response"``; the response is what :meth:`geocode` returns.
 
         Examples:
-            >>> results = connector.batch_geocode(
-            ...     ["1600 Pennsylvania Ave NW, DC", "350 Fifth Ave, NY"],
-            ... )
-            >>> for item in results["results"]:
+            >>> for item in connector.batch_geocode(addresses)["results"]:
             ...     print(item["response"]["results"][0]["location"])
         """
         params = self._base_params(fields)
         params["limit"] = str(limit)
         return self._request("POST", "/geocode", params=params, json_body=addresses)
-
-    # ── Reverse geocoding ─────────────────────────────────────────────
 
     @retry_geocodio_operation
     def reverse_geocode(
@@ -274,27 +217,16 @@ class GeocodioConnector(BaseConnection):
         limit: int = 1,
     ) -> Dict[str, Any]:
         """
-        Reverse geocode a single coordinate pair (coordinates → address).
+        Reverse geocode one coordinate pair (coordinates → address).
 
         Args:
             lat: Latitude (decimal degrees)
             lng: Longitude (decimal degrees)
-            fields: Optional Geocodio field appends
-            limit: Maximum number of candidate results (default 1)
+            fields: Extra data to append (see the class docstring)
+            limit: Maximum number of candidate results
 
         Returns:
-            Geocodio response dict with ``"results"`` list. Each result
-            contains ``"formatted_address"``, ``"location"``,
-            ``"accuracy"``, ``"accuracy_type"``, and ``"source"``.
-
-        Raises:
-            RateLimitError: If the account quota is exceeded
-            ConnectionError: If the request fails
-
-        Examples:
-            >>> result = connector.reverse_geocode(38.8976, -77.0366)
-            >>> print(result["results"][0]["formatted_address"])
-            '1600 Pennsylvania Ave NW, Washington, DC 20500'
+            Dict with a ``"results"`` list; each result is as in :meth:`geocode`
         """
         params = self._base_params(fields)
         params["q"] = f"{lat},{lng}"
@@ -312,23 +244,13 @@ class GeocodioConnector(BaseConnection):
         Reverse geocode up to 10,000 coordinate pairs in a single request.
 
         Args:
-            coordinates: Either a list of ``"lat,lng"`` strings, or a dict
-                mapping arbitrary keys to ``"lat,lng"`` strings.
-            fields: Optional Geocodio field appends
-            limit: Maximum candidate results per coordinate (default 1)
+            coordinates: A list of ``"lat,lng"`` strings, or a dict of your own
+                keys to ``"lat,lng"`` strings
+            fields: Extra data to append (see the class docstring)
+            limit: Maximum candidate results per coordinate
 
         Returns:
-            Geocodio response dict with a ``"results"`` key structured the
-            same way as :meth:`batch_geocode`.
-
-        Raises:
-            RateLimitError: If the account quota is exceeded
-            ConnectionError: If the request fails
-
-        Examples:
-            >>> results = connector.batch_reverse_geocode(
-            ...     ["38.8976,-77.0366", "40.7484,-73.9967"],
-            ... )
+            Dict with a ``"results"`` key, shaped as in :meth:`batch_geocode`
         """
         params = self._base_params(fields)
         params["limit"] = str(limit)

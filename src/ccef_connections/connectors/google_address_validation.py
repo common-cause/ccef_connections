@@ -1,20 +1,17 @@
 """
-Google Address Validation connector for CCEF connections library.
+Google Address Validation connector: checks and standardizes one postal address per call.
 
-Validates and standardizes one postal address per request via
-``POST https://addressvalidation.googleapis.com/v1:validateAddress``. It returns
-the corrected address, per-component confirmation levels, a verdict
-(``possibleNextAction``: ACCEPT / CONFIRM / CONFIRM_ADD_SUBPREMISES / FIX), and,
-for US and Puerto Rico addresses, USPS data including ZIP+4 and DPV.
+Google returns the corrected address, a confirmation level per component, a verdict
+(``possibleNextAction``: ACCEPT / CONFIRM / CONFIRM_ADD_SUBPREMISES / FIX), and, for US and
+Puerto Rico addresses, USPS data including ZIP+4 and DPV.
 
-**Every request is billed.** There is no batch endpoint and no free re-ask, so a
-caller should send only the addresses it cannot resolve otherwise, and should
-keep its own spend cap (see roi-account-contact-information for the pattern).
+**Every request is billed**, including a repeat of the same address, and there is no batch
+endpoint. Send only the addresses you cannot resolve another way, and keep your own spend
+cap (roi-account-contact-information has the pattern).
 
-Authentication: the key goes in the ``X-Goog-Api-Key`` header rather than the
-``?key=`` query parameter, so it never appears in a logged URL or an exception
-message. It is read from ``GOOGLE_MAPS_API_KEY_PASSWORD``, a BARE ``AIza...``
-string (see ``CredentialManager.get_google_maps_key``).
+The key is read from ``GOOGLE_MAPS_API_KEY_PASSWORD``, a BARE ``AIza...`` string. It is sent
+in the ``X-Goog-Api-Key`` header, not the ``?key=`` parameter, so it never appears in a
+logged URL or an exception message.
 """
 
 import logging
@@ -33,7 +30,10 @@ ADDRESS_VALIDATION_URL = "https://addressvalidation.googleapis.com/v1:validateAd
 
 class GoogleAddressValidationConnector(BaseConnection):
     """
-    Google Maps Platform Address Validation.
+    Google Maps Platform Address Validation. Methods connect on first use.
+
+    ``requests_made`` counts the requests this instance sent that got any response,
+    retries included. A request that failed without a response is not counted.
 
     Examples:
         >>> av = GoogleAddressValidationConnector()
@@ -47,10 +47,10 @@ class GoogleAddressValidationConnector(BaseConnection):
     def __init__(self) -> None:
         super().__init__()
         self._api_key: Optional[str] = None
-        self.requests_made = 0  # billed calls this instance sent (2xx or 4xx)
+        self.requests_made = 0
 
     def connect(self) -> None:
-        """Load the API key. Makes no live call; the key is checked on first use."""
+        """Load the API key. Makes no API call; the key is checked on first use."""
         try:
             self._api_key = self._credential_manager.get_google_maps_key()
             self._is_connected = True
@@ -73,8 +73,7 @@ class GoogleAddressValidationConnector(BaseConnection):
         if not self._is_connected:
             self.connect()
         if not self._api_key:
-            # Same trap Geocodio fell into (0.13.1): never send a request
-            # without a key, because the 403 then blames the credential.
+            # Without a key Google's 403 would wrongly blame the credential.
             raise ConnectionError("Google Maps API key unavailable after connect()")
 
     def _post(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -97,9 +96,8 @@ class GoogleAddressValidationConnector(BaseConnection):
                 retry_after=int(resp.headers.get("Retry-After", 30)),
             )
         if resp.status_code >= 400:
-            # Google's error body carries the reason (API_KEY_INVALID,
-            # BILLING_DISABLED, the API not enabled, ...). It never contains
-            # the key, because the key travels in a header.
+            # The body gives the reason (API_KEY_INVALID, BILLING_DISABLED, the API
+            # not enabled, ...). It never contains the key, which is in a header.
             raise ConnectionError(
                 f"Google Address Validation error {resp.status_code}: {resp.text[:500]}")
         return resp.json()
@@ -117,21 +115,24 @@ class GoogleAddressValidationConnector(BaseConnection):
         previous_response_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Validate one address. Returns Google's response dict (``result``,
-        ``responseId``).
+        Validate one address. Billed on every call.
 
         Args:
-            address_lines: street line(s); a single string is one line. May also
+            address_lines: Street line(s); a single string is one line. It can also
                 be the whole address on one line, leaving the other args None.
-            region_code: CLDR region, e.g. ``"US"``, ``"CA"``, ``"PR"``.
-            locality / administrative_area / postal_code: city, state, ZIP.
-            enable_usps_cass: US/PR only. Asks for CASS-certified processing.
-            previous_response_id: the ``responseId`` of an earlier call on the
-                SAME address, for Google's re-validation flow.
+            region_code: CLDR region, e.g. ``"US"``, ``"CA"``, ``"PR"``
+            locality / administrative_area / postal_code: City, state, ZIP
+            enable_usps_cass: Ask for CASS-certified processing (US/PR only)
+            previous_response_id: The ``responseId`` of an earlier call on the
+                SAME address, for Google's re-validation flow
+
+        Returns:
+            Google's response dict (``result``, ``responseId``); see :meth:`summarize`
 
         Raises:
-            RateLimitError: 429 (retried up to 3 times)
-            ConnectionError: any other error, including a bad key or a disabled
+            ValueError: If ``address_lines`` is empty
+            RateLimitError: On 429, after 3 attempts
+            ConnectionError: On any other error, including a bad key or a disabled
                 API or billing account
         """
         lines = [address_lines] if isinstance(address_lines, str) else list(address_lines)
@@ -155,10 +156,11 @@ class GoogleAddressValidationConnector(BaseConnection):
     @staticmethod
     def summarize(response: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Flatten a response into the fields a hygiene rule decides on.
+        Flatten a response into the fields an address-cleaning rule decides on.
 
-        Every key is always present (``None`` when Google omits it), so a caller
-        can write a row without guarding each field.
+        Every key is always present, so a caller can write a row without checking
+        each one. A field Google omits is None, except that the flags are False and
+        the component lists are empty.
         """
         result = response.get("result") or {}
         verdict = result.get("verdict") or {}

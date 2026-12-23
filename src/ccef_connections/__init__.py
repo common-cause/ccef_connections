@@ -1,13 +1,9 @@
 """
-CCEF Connections - Reusable connection library for CCEF data integrations.
+Connectors for the services CCEF integrates with, using Civis-style credentials.
 
-This library provides unified connection management for Airtable, OpenAI,
-Google Sheets, BigQuery and Snowflake with Civis credential compatibility.
-
-Connectors are imported lazily (PEP 562): importing this package only loads
-the lightweight core. Connectors whose third-party dependencies live behind
-an extra raise an ImportError with the matching ``pip install`` hint if that
-extra is not installed.
+Connectors are imported lazily (PEP 562): importing this package loads only the
+lightweight core. A connector whose dependencies live behind an extra raises an
+ImportError with the matching ``pip install`` hint if that extra is not installed.
 """
 
 import importlib
@@ -72,8 +68,7 @@ _LAZY_IMPORTS = {
     "ActionNetworkConnector": ("ccef_connections.connectors.action_network", None),
     "ActBlueConnector": ("ccef_connections.connectors.actblue", None),
     "AirtableConnector": ("ccef_connections.connectors.airtable", "airtable"),
-    # No extra: the webhooks API is plain REST, and a consumer that only wants
-    # live change notification should not have to install pyairtable for it.
+    # No extra: the webhooks API is plain REST, so it doesn't need pyairtable.
     "AirtableWebhooksConnector": ("ccef_connections.connectors.airtable_webhooks", None),
     "AsanaConnector": ("ccef_connections.connectors.asana", None),
     "BigQueryConnector": ("ccef_connections.connectors.bigquery", "bigquery"),

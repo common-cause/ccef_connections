@@ -1,15 +1,8 @@
 """
-Protect the Vote (PTV) connector for CCEF connections library.
+Protect the Vote (PTV) connector: volunteer signups, users and shifts.
 
-Provides read access to shift volunteer signup data, volunteer user records,
-and shift availability data from the PTV API. All three endpoints return
-CSV data per state, accessible via HTTP Basic Auth combined with an API
-key query parameter.
-
-Endpoints:
-    - shift_volunteers_csv: Volunteer signups per shift
-    - users_csv:            All registered volunteers
-    - state_shifts_csv:     All shifts (availability, fill rates)
+Read-only. Each endpoint returns one state's data as CSV, using HTTP Basic Auth
+plus the API key as a query parameter.
 """
 
 import csv
@@ -33,24 +26,18 @@ logger = logging.getLogger(__name__)
 PTV_API_BASE = "https://app.protectthevote.net/api"
 PTV_DEFAULT_USERNAME = "colab"
 
-# Read timeout, seconds. Was a hardcoded 60 until 0.34.0, which is under what a
-# large state's shift_volunteers export now takes: OR crossed 60s in Oct 2026
-# and every caller started failing with a bare ReadTimeout.
-#
-# 150 is deliberately ABOVE Cloudflare's origin timeout (~100s in front of PTV),
-# not below it. A slow-but-healthy export finishes inside Cloudflare's window and
-# now succeeds; one that does NOT finish comes back as a clean HTTP **524**,
-# which says the ORIGIN gave up. Setting this lower converts that 524 into a
-# client-side ReadTimeout and throws away the only signal distinguishing "our
-# patience was too short" from "PTV cannot serve this state at all" -- a
-# distinction that matters, because raising a client timeout can never fix a 524.
+# Seconds. A large state's shift_volunteers export can take more than 60.
+# 150 is deliberately above the ~100s origin timeout of the Cloudflare layer in
+# front of PTV, so an export that never finishes comes back as HTTP 524. That
+# says PTV cannot serve the state, which a longer timeout here can't fix. A lower
+# value would turn it into a ReadTimeout and hide the difference.
 PTV_DEFAULT_TIMEOUT = 150
 
 _ENDPOINT_SHIFT_VOLUNTEERS = f"{PTV_API_BASE}/shift_volunteers_csv"
 _ENDPOINT_USERS = f"{PTV_API_BASE}/users_csv"
 _ENDPOINT_STATE_SHIFTS = f"{PTV_API_BASE}/state_shifts_csv"
 
-# When a state has no data the API returns this JSON string instead of CSV.
+# In the response when a state has no data: the API returns JSON, not CSV.
 _NOT_FOUND_MARKER = '"errors"'
 
 
@@ -58,37 +45,33 @@ class PTVConnector(BaseConnection):
     """
     Protect the Vote (PTV) connector for reading shift and volunteer data.
 
-    Provides access to three PTV API endpoints, all returning per-state CSV:
+    * ``get_shift_volunteers``: volunteer signups, each with its shift
+    * ``get_users``: all registered volunteers and their attributes
+    * ``get_state_shifts``: all shifts with volunteer counts and fill rates
 
-    * ``get_shift_volunteers`` / ``get_all_shift_volunteers`` —
-      volunteer signups attached to specific shifts
-    * ``get_users`` / ``get_all_users`` —
-      all registered volunteers and their attributes
-    * ``get_state_shifts`` / ``get_all_state_shifts`` —
-      all shifts with volunteer counts and fill rates
+    Each has a ``get_all_*`` version that takes a list of states and adds a
+    'state' key to every row. An error in any state raises, and the rows already
+    fetched are lost. A state with no data returns no rows.
 
-    Credentials:
-        Reads ``PTV_API_KEY_PASSWORD`` from the environment (or .env file).
+    The API key is read from ``PTV_API_KEY_PASSWORD``. Methods connect on first
+    use. They raise AuthenticationError on HTTP 401, RateLimitError on 429 (after
+    5 attempts), and ConnectionError on any other HTTP or network error.
 
     Examples:
         >>> connector = PTVConnector()
-        >>> connector.connect()
         >>> signups = connector.get_shift_volunteers("PA")
         >>> volunteers = connector.get_all_users(["PA", "GA", "AZ"])
-        >>> shifts = connector.get_all_state_shifts(["PA", "GA"])
     """
 
     def __init__(self, username: str = PTV_DEFAULT_USERNAME,
                  timeout: int = PTV_DEFAULT_TIMEOUT) -> None:
         """
-        Initialize the PTV connector.
-
         Args:
-            username: HTTP Basic Auth username. Defaults to 'colab', which
-                is the standard username for PTV API access.
-            timeout: Per-request read timeout in seconds. See
-                PTV_DEFAULT_TIMEOUT -- raise it for a state whose export is
-                slow but healthy; it cannot rescue one that returns 524.
+            username: HTTP Basic Auth username. The default, 'colab', is the
+                standard one for PTV API access.
+            timeout: Per-request timeout in seconds. Raise it for a state whose
+                export is slow but finishes; it cannot rescue one that returns
+                524 (see PTV_DEFAULT_TIMEOUT).
         """
         super().__init__()
         self._timeout: int = timeout
@@ -97,7 +80,7 @@ class PTVConnector(BaseConnection):
 
     def connect(self) -> None:
         """
-        Load the PTV API key from credentials.
+        Load the PTV API key. Makes no API call.
 
         Raises:
             CredentialError: If PTV_API_KEY_PASSWORD is not set
@@ -108,11 +91,8 @@ class PTVConnector(BaseConnection):
             self._is_connected = True
             logger.info("Successfully connected to PTV")
         except CredentialError:
-            # Re-raised as-is, matching SheetsConnector/BigQueryConnector/etc.
-            # A missing credential is not a connection failure: wrapping it in
-            # ConnectionError told the caller to check the network when the fix
-            # is to set PTV_API_KEY_PASSWORD. The two are sibling classes, so
-            # `except ConnectionError` never caught this anyway.
+            # Not wrapped in ConnectionError, which would tell the caller to
+            # check the network when the fix is to set PTV_API_KEY_PASSWORD.
             logger.error("Failed to connect to PTV: PTV_API_KEY credential missing")
             raise
         except Exception as e:
@@ -120,37 +100,23 @@ class PTVConnector(BaseConnection):
             raise ConnectionError(f"Failed to connect to PTV: {str(e)}") from e
 
     def disconnect(self) -> None:
-        """Clear the PTV connection state."""
         self._api_key = None
         self._is_connected = False
         logger.debug("Disconnected from PTV")
 
     def health_check(self) -> bool:
-        """
-        Check if the connector is ready to make API requests.
-
-        Returns:
-            True if connected and API key is loaded, False otherwise.
-        """
+        """Whether an API key is loaded. Makes no API call."""
         return self._is_connected and self._api_key is not None
-
-    # -- HTTP helpers ----------------------------------------------------------
 
     def _fetch_csv(self, endpoint: str, state_code: str,
                    timeout: Optional[int] = None) -> str:
         """
-        Fetch raw CSV text from a PTV endpoint for a given state.
-
-        When the API has no data for a state it returns a JSON error body
-        instead of CSV. This method detects that and returns an empty string
-        so callers always receive parseable (possibly empty) CSV content.
+        Fetch one state's CSV text, or "" when the state has no data.
 
         Args:
             endpoint: Full PTV endpoint URL
             state_code: Two-letter state code (e.g. 'PA')
-
-        Returns:
-            Raw CSV text, or empty string when the state has no data
+            timeout: Seconds, overriding the connector's timeout
 
         Raises:
             AuthenticationError: On 401 responses
@@ -189,7 +155,7 @@ class PTVConnector(BaseConnection):
                 f"PTV API error {resp.status_code}: {resp.text}"
             )
 
-        # When a state has no data the API returns a JSON error body
+        # With no data for a state, the API returns a JSON error body
         # (e.g. {"errors":{"detail":"Not Found"}}) instead of CSV.
         if _NOT_FOUND_MARKER in resp.text:
             logger.debug(f"No data for state {state_code} at {endpoint}")
@@ -204,15 +170,10 @@ class PTVConnector(BaseConnection):
         reader = csv.DictReader(io.StringIO(csv_text))
         return list(reader)
 
-    # -- Shift volunteers (shift_volunteers_csv) --------------------------------
-
     @retry_ptv_operation
     def get_shift_volunteers(self, state_code: str) -> List[Dict[str, Any]]:
         """
-        Fetch volunteer signups for a single state.
-
-        Args:
-            state_code: Two-letter state code (e.g. 'PA')
+        Fetch volunteer signups for one state (two-letter code).
 
         Returns:
             List of dicts with keys: shift_id, inserted_at, date, start_time,
@@ -227,30 +188,15 @@ class PTVConnector(BaseConnection):
     def get_all_shift_volunteers(
         self, state_codes: List[str]
     ) -> List[Dict[str, Any]]:
-        """
-        Fetch volunteer signups for multiple states.
-
-        A 'state' key is added to each row with the two-letter state code.
-
-        Args:
-            state_codes: List of two-letter state codes
-
-        Returns:
-            Combined list of signup dicts across all states.
-        """
+        """get_shift_volunteers() for several states, with a 'state' key on each row."""
         return self._collect_all(
             state_codes, self.get_shift_volunteers, label="shift_volunteers"
         )
 
-    # -- All users (users_csv) -------------------------------------------------
-
     @retry_ptv_operation
     def get_users(self, state_code: str) -> List[Dict[str, Any]]:
         """
-        Fetch all registered volunteers for a single state.
-
-        Args:
-            state_code: Two-letter state code (e.g. 'PA')
+        Fetch all registered volunteers for one state (two-letter code).
 
         Returns:
             List of dicts with keys: id, email, join_date, phone_number,
@@ -263,28 +209,13 @@ class PTVConnector(BaseConnection):
         return rows
 
     def get_all_users(self, state_codes: List[str]) -> List[Dict[str, Any]]:
-        """
-        Fetch all registered volunteers for multiple states.
-
-        A 'state' key is added to each row with the two-letter state code.
-
-        Args:
-            state_codes: List of two-letter state codes
-
-        Returns:
-            Combined list of volunteer dicts across all states.
-        """
+        """get_users() for several states, with a 'state' key on each row."""
         return self._collect_all(state_codes, self.get_users, label="users")
-
-    # -- State shifts (state_shifts_csv) ---------------------------------------
 
     @retry_ptv_operation
     def get_state_shifts(self, state_code: str) -> List[Dict[str, Any]]:
         """
-        Fetch all shifts (with fill rates) for a single state.
-
-        Args:
-            state_code: Two-letter state code (e.g. 'PA')
+        Fetch all shifts, with fill rates, for one state (two-letter code).
 
         Returns:
             List of dicts with keys: id, date, start_time, end_time,
@@ -298,22 +229,10 @@ class PTVConnector(BaseConnection):
     def get_all_state_shifts(
         self, state_codes: List[str]
     ) -> List[Dict[str, Any]]:
-        """
-        Fetch all shifts (with fill rates) for multiple states.
-
-        A 'state' key is added to each row with the two-letter state code.
-
-        Args:
-            state_codes: List of two-letter state codes
-
-        Returns:
-            Combined list of shift dicts across all states.
-        """
+        """get_state_shifts() for several states, with a 'state' key on each row."""
         return self._collect_all(
             state_codes, self.get_state_shifts, label="state_shifts"
         )
-
-    # -- Internal helpers ------------------------------------------------------
 
     def _collect_all(
         self,
@@ -322,15 +241,9 @@ class PTVConnector(BaseConnection):
         label: str,
     ) -> List[Dict[str, Any]]:
         """
-        Loop over states, call fetch_fn for each, add 'state' key, combine.
+        Call fetch_fn for each state, add a 'state' key, and combine the rows.
 
-        Args:
-            state_codes: List of two-letter state codes
-            fetch_fn: Single-state fetch method to call
-            label: Log label for progress messages
-
-        Returns:
-            Combined list of dicts with 'state' key added to each row.
+        ``label`` names the data in progress log lines.
         """
         all_rows: List[Dict[str, Any]] = []
         total = len(state_codes)

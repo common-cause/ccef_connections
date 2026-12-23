@@ -1,9 +1,4 @@
-"""
-OpenAI/ChatGPT connector for CCEF connections library.
-
-This module provides a wrapper around langchain-openai with automatic credential
-management and support for structured outputs.
-"""
+"""OpenAI chat model connector, built on langchain."""
 
 import logging
 import os
@@ -58,8 +53,8 @@ def _install_quota_hooks(llm: Any) -> None:
     Attach the quota hooks to a chat model's HTTP clients.
 
     langchain shares one cached httpx client between models, so this checks
-    before adding. If a future langchain or openai release moves the client, the
-    hook is skipped and quota errors go back to the SDK's bounded retry.
+    before adding. If a langchain or openai release moves the client, the hook
+    is skipped and quota errors go back to the SDK's bounded retry.
     """
     for attr, hook in (
         ("root_client", _stop_quota_retry),
@@ -76,40 +71,33 @@ def _install_quota_hooks(llm: Any) -> None:
 
 class OpenAIConnector(BaseConnection):
     """
-    OpenAI/ChatGPT connector with langchain integration.
+    OpenAI connector that returns langchain chat models.
 
-    This connector provides an interface to OpenAI models using langchain-openai,
-    with automatic credential management and support for structured outputs.
+    Reads the key from ``OPENAI_API_KEY_PASSWORD``. Methods connect on first use.
 
     Examples:
         >>> connector = OpenAIConnector()
         >>> llm = connector.get_chat_model("gpt-4o")
-        >>>
-        >>> # With structured output
-        >>> class Response(BaseModel):
-        ...     answer: str
-        ...     confidence: float
-        >>>
-        >>> structured_llm = llm.with_structured_output(Response)
-        >>> result = structured_llm.invoke("What is 2+2?")
+        >>> response = llm.invoke("Hello, how are you?")
     """
 
     def __init__(self) -> None:
-        """Initialize the OpenAI connector."""
         super().__init__()
         self._api_key: Optional[str] = None
 
     def connect(self) -> None:
         """
-        Establish connection to OpenAI by setting up credentials.
+        Load the API key. Makes no API call.
+
+        langchain reads the key from the environment, so this sets
+        ``OPENAI_API_KEY`` for the whole process. disconnect() does not unset it.
 
         Raises:
-            CredentialError: If OpenAI API key is missing
-            ConnectionError: If connection setup fails
+            CredentialError: If the OpenAI API key is missing
+            ConnectionError: If anything else fails
         """
         try:
             api_key = self._credential_manager.get_openai_key()
-            # Set the API key in environment for langchain to use
             os.environ["OPENAI_API_KEY"] = api_key
             self._api_key = api_key
             self._is_connected = True
@@ -122,18 +110,12 @@ class OpenAIConnector(BaseConnection):
             raise ConnectionError(f"Failed to connect to OpenAI: {str(e)}") from e
 
     def disconnect(self) -> None:
-        """Clean up OpenAI connection."""
         self._api_key = None
         self._is_connected = False
         logger.debug("Disconnected from OpenAI")
 
     def health_check(self) -> bool:
-        """
-        Check if the OpenAI connection is healthy.
-
-        Returns:
-            True if connected and API key is set, False otherwise
-        """
+        """Whether an API key is loaded. Makes no API call."""
         return self._is_connected and self._api_key is not None
 
     def get_chat_model(
@@ -143,27 +125,19 @@ class OpenAIConnector(BaseConnection):
         **kwargs: Any,
     ) -> Any:
         """
-        Get a configured chat model instance.
+        Get a configured langchain chat model.
 
         Rate limits and transient errors are retried by the ``openai`` SDK
         (``max_retries=2`` unless overridden). An exhausted quota or billing
         problem raises ``openai.RateLimitError`` on the first response.
 
         Args:
-            model: Model name (default: "gpt-4o")
-            temperature: Temperature for generation (default: 0.1)
-            **kwargs: Additional arguments to pass to init_chat_model
+            model: Model name
+            temperature: Sampling temperature
+            **kwargs: Passed to langchain's ``init_chat_model``
 
         Returns:
-            Configured ChatOpenAI instance
-
-        Raises:
-            ConnectionError: If not connected
-
-        Examples:
-            >>> connector = OpenAIConnector()
-            >>> llm = connector.get_chat_model("gpt-4o", temperature=0.2)
-            >>> response = llm.invoke("Hello, how are you?")
+            ChatOpenAI instance
         """
         if not self._is_connected:
             self.connect()
@@ -185,33 +159,27 @@ class OpenAIConnector(BaseConnection):
         temperature: float = 0.1,
     ) -> BaseModel:
         """
-        Invoke the model with structured output.
-
-        This is a convenience method that wraps the common pattern of using
-        structured outputs with Pydantic models.
+        Send one system and one user message and parse the reply into a model.
 
         Args:
             model: Model name (e.g., "gpt-4o")
             system_prompt: System prompt
             user_content: User message content
-            response_model: Pydantic model class for structured output
-            temperature: Temperature for generation
+            response_model: Pydantic model class for the output
+            temperature: Sampling temperature
 
         Returns:
-            Instance of the response_model with parsed output
+            Instance of response_model
 
         Examples:
-            >>> from pydantic import BaseModel
             >>> class Analysis(BaseModel):
             ...     sentiment: str
             ...     summary: str
-            >>>
-            >>> connector = OpenAIConnector()
             >>> result = connector.invoke_with_structured_output(
             ...     "gpt-4o",
             ...     "You are a helpful assistant.",
             ...     "Analyze this text: I love this product!",
-            ...     Analysis
+            ...     Analysis,
             ... )
             >>> print(result.sentiment, result.summary)
         """
@@ -230,16 +198,9 @@ class OpenAIConnector(BaseConnection):
 
     def create_prompt_template(self, messages: list) -> ChatPromptTemplate:
         """
-        Create a chat prompt template.
-
-        Args:
-            messages: List of (role, content) tuples
-
-        Returns:
-            ChatPromptTemplate instance
+        Create a ChatPromptTemplate from a list of (role, content) tuples.
 
         Examples:
-            >>> connector = OpenAIConnector()
             >>> template = connector.create_prompt_template([
             ...     ("system", "You are a helpful assistant."),
             ...     ("human", "{user_input}")

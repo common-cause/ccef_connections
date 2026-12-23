@@ -1,9 +1,4 @@
-"""
-Google Sheets write connector for CCEF connections library.
-
-Provides read/write access to Google Sheets for creating and updating
-spreadsheets using service account authentication.
-"""
+"""Read/write Google Sheets connector, using a service account."""
 
 import logging
 from typing import Any, List, Optional
@@ -24,8 +19,8 @@ class SheetsWriterConnector(BaseConnection):
     Google Sheets connector with read/write access.
 
     Uses the same GOOGLE_SHEETS_CREDENTIALS_PASSWORD credential as
-    SheetsConnector but with write scopes. Provides helpers for
-    creating/updating spreadsheets in bulk.
+    SheetsConnector, with write scopes. Methods that open a spreadsheet connect
+    on first use.
 
     Examples:
         >>> writer = SheetsWriterConnector()
@@ -45,11 +40,11 @@ class SheetsWriterConnector(BaseConnection):
 
     def connect(self) -> None:
         """
-        Establish connection using service account credentials.
+        Build the gspread client from the service account credentials.
 
         Raises:
-            CredentialError: If credentials are missing or invalid
-            ConnectionError: If connection fails
+            CredentialError: If the credentials are missing or invalid
+            ConnectionError: If anything else fails
         """
         try:
             creds_dict = self._credential_manager.get_google_sheets_credentials()
@@ -85,16 +80,14 @@ class SheetsWriterConnector(BaseConnection):
         self, title: str, folder_id: Optional[str] = None
     ) -> gspread.Spreadsheet:
         """
-        Open an existing spreadsheet by title, or create it if not found.
-
-        When folder_id is provided, both the lookup and creation happen within
-        that Drive folder — the service account's personal Drive quota is never
-        touched.  Without folder_id, falls back to the service account's root
-        (requires available SA quota).
+        Open a spreadsheet by title, or create it if not found.
 
         Args:
             title: Spreadsheet title to look up or create
-            folder_id: Google Drive folder ID to scope the lookup/creation
+            folder_id: Google Drive folder to look in and create in. Pass a
+                folder on a shared drive to avoid using the service account's
+                own Drive quota. When None, the lookup covers every spreadsheet
+                the account can open and creation goes to the account's root.
 
         Returns:
             gspread.Spreadsheet instance
@@ -102,7 +95,6 @@ class SheetsWriterConnector(BaseConnection):
         self._ensure_connected()
 
         if folder_id:
-            # Search within the target folder so we never write to SA's root
             drive = build_service("drive", "v3", credentials=self._credentials)
             safe_title = title.replace("'", "\\'")
             results = drive.files().list(
@@ -121,7 +113,6 @@ class SheetsWriterConnector(BaseConnection):
                 ss = self._client.open_by_key(files[0]["id"])
                 logger.info(f"Opened existing spreadsheet in folder: {title}")
                 return ss
-            # Create directly in the folder — bypasses SA quota
             file_meta = {
                 "name": title,
                 "mimeType": "application/vnd.google-apps.spreadsheet",
@@ -134,7 +125,6 @@ class SheetsWriterConnector(BaseConnection):
             logger.info(f"Created new spreadsheet in folder: {title}")
             return ss
 
-        # Fallback: no folder specified — use SA's own Drive
         try:
             ss = self._client.open(title)
             logger.info(f"Opened existing spreadsheet: {title}")
@@ -149,15 +139,8 @@ class SheetsWriterConnector(BaseConnection):
         """
         Open an existing spreadsheet by ID.
 
-        Use this for sheets you don't own the title of — trackers, partner
-        sheets, anything referenced by URL. get_or_create_spreadsheet is for
-        sheets this pipeline owns and may need to create.
-
-        Args:
-            spreadsheet_id: The Google Sheets spreadsheet ID (from its URL)
-
-        Returns:
-            gspread.Spreadsheet instance
+        Use this for sheets someone else owns, such as trackers and partner
+        sheets. get_or_create_spreadsheet is for sheets this pipeline owns.
         """
         self._ensure_connected()
         logger.debug(f"Opening spreadsheet by id: {spreadsheet_id}")
@@ -173,16 +156,14 @@ class SheetsWriterConnector(BaseConnection):
         """
         Read an A1-notation range from a worksheet.
 
-        Short rows are returned short (Sheets truncates trailing empties), so
-        index defensively when reading a rectangular block.
-
         Args:
             spreadsheet: Target spreadsheet
             worksheet_name: Tab name to read from
             range_name: A1 notation relative to the tab, e.g. "A4:B54"
 
         Returns:
-            List of rows; each row is a list of cell values
+            List of rows. Sheets drops trailing empty cells, so rows can be
+            shorter than the range.
         """
         ws = spreadsheet.worksheet(worksheet_name)
         return ws.get(range_name)
@@ -199,15 +180,8 @@ class SheetsWriterConnector(BaseConnection):
         """
         Write a single cell, leaving the rest of the worksheet untouched.
 
-        write_worksheet clears the tab first, so it can't be used to update one
-        cell of a sheet someone else maintains. This can.
-
-        Args:
-            spreadsheet: Target spreadsheet
-            worksheet_name: Tab name to write to
-            row: 1-based row number
-            col: 1-based column number
-            value: Cell value
+        Use this on a sheet someone else maintains, because write_worksheet
+        clears the whole tab. ``row`` and ``col`` are 1-based.
         """
         ws = spreadsheet.worksheet(worksheet_name)
         ws.update_cell(row, col, value)
@@ -219,16 +193,7 @@ class SheetsWriterConnector(BaseConnection):
     def get_or_add_worksheet(
         self, spreadsheet: gspread.Spreadsheet, title: str
     ) -> gspread.Worksheet:
-        """
-        Return an existing worksheet by title, or add it if missing.
-
-        Args:
-            spreadsheet: gspread.Spreadsheet to look in
-            title: Worksheet tab name
-
-        Returns:
-            gspread.Worksheet instance
-        """
+        """Return a worksheet by title, adding a 1x1 one if it is missing."""
         try:
             ws = spreadsheet.worksheet(title)
             logger.debug(f"Found existing worksheet: {title}")
@@ -247,28 +212,25 @@ class SheetsWriterConnector(BaseConnection):
         value_input_option: str = "RAW",
     ) -> None:
         """
-        Clear a worksheet and write a 2D list of values.
+        Clear a worksheet (creating it if missing) and write a 2D list to it.
 
-        Row 0 of data becomes the header row. Existing content is erased first.
+        Existing content is erased first, even when ``data`` is empty. The tab
+        is resized to fit, taking its width from the first row.
 
         Args:
             spreadsheet: Target spreadsheet
             worksheet_name: Tab name to write to
-            data: List of rows; each row is a list of cell values
+            data: List of rows; row 0 is the header row
             value_input_option: "RAW" (literal values) or "USER_ENTERED"
-                (Sheets parses formulas, dates, numbers). Use USER_ENTERED
-                whenever data contains formula strings starting with "=".
+                (Sheets parses formulas, dates and numbers). Formula strings
+                starting with "=" need USER_ENTERED.
         """
         ws = self.get_or_add_worksheet(spreadsheet, worksheet_name)
         ws.clear()
         if data:
-            # Sheets rejects a resize that would delete every non-frozen row,
-            # so a tab with a frozen header cannot shrink to one row -- which
-            # is exactly a header-only export whose source has no rows yet.
-            # format_header_row freezes row 1 and grows such a tab to 2; this
-            # is the other half of that, keeping the tab legal on every run
-            # after the first. The spare row is blank, and the next write with
-            # real data resizes over it.
+            # Sheets rejects a resize that would delete every non-frozen row, so
+            # a tab with a frozen header (see format_header_row) keeps one blank
+            # row when the data is only a header.
             frozen_rows = ws.frozen_row_count or 0
             ws.resize(
                 rows=max(len(data), frozen_rows + 1, 1),
@@ -287,13 +249,7 @@ class SheetsWriterConnector(BaseConnection):
     def delete_worksheet_if_exists(
         self, spreadsheet: gspread.Spreadsheet, title: str
     ) -> None:
-        """
-        Delete a worksheet by title if it exists (silently skips if not found).
-
-        Args:
-            spreadsheet: Target spreadsheet
-            title: Tab name to delete
-        """
+        """Delete a worksheet by title. Does nothing if it does not exist."""
         try:
             ws = spreadsheet.worksheet(title)
             spreadsheet.del_worksheet(ws)
@@ -305,19 +261,10 @@ class SheetsWriterConnector(BaseConnection):
     def format_header_row(
         self, spreadsheet: gspread.Spreadsheet, worksheet_name: str
     ) -> None:
-        """
-        Bold and freeze row 1 of the named worksheet.
-
-        Args:
-            spreadsheet: Target spreadsheet
-            worksheet_name: Tab name to format
-        """
+        """Bold and freeze row 1 of the named worksheet."""
         ws = spreadsheet.worksheet(worksheet_name)
-        # Sheets rejects freezing every visible row ("You can't freeze all
-        # visible rows"), which is what a header-only tab is -- the normal
-        # state of a newly provisioned export with no data rows yet. Grow by
-        # one so the freeze is always legal; the blank row is harmless and the
-        # next write_worksheet resizes to fit real data.
+        # Sheets refuses to freeze every row, so a header-only tab needs a
+        # second, blank row. The next write_worksheet resizes to fit its data.
         if ws.row_count <= 1:
             ws.resize(rows=2)
         ws.freeze(rows=1)
@@ -329,10 +276,9 @@ class SheetsWriterConnector(BaseConnection):
         self, spreadsheet: gspread.Spreadsheet, folder_id: str
     ) -> None:
         """
-        Move a spreadsheet into a specific Google Drive folder.
+        Move a spreadsheet into a Drive folder, removing it from any other.
 
-        Safe to call on re-runs — if the file is already in the target folder,
-        this is a no-op. Removes the file from any other parent folders.
+        Does nothing if the file is already in that folder.
 
         Args:
             spreadsheet: Spreadsheet to move
@@ -342,7 +288,6 @@ class SheetsWriterConnector(BaseConnection):
         drive = build_service("drive", "v3", credentials=self._credentials)
         file_id = spreadsheet.id
 
-        # Check current parents to avoid a redundant move
         meta = drive.files().get(fileId=file_id, fields="parents").execute()
         current_parents = meta.get("parents", [])
 

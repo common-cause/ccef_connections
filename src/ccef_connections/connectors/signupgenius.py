@@ -1,28 +1,17 @@
 """
-SignUpGenius connector for CCEF connections library.
+SignUpGenius connector: read-only access to the key-based API v2 (Pro accounts).
 
-Read-only access to the SignUpGenius key-based API v2 (Pro accounts only):
-the account profile, the account's signups, and per-signup slot reports.
+API behaviour:
 
-Authentication is a plain API key passed as the ``user_key`` query parameter.
-The key is read from ``SIGNUPGENIUS_API_KEY_PASSWORD`` and is found in the
-SignUpGenius UI under profile → Settings → Pro Tools → API Management.
-
-Behaviour verified live 2026-09-28 (CC's Platinum account):
-
-- A bad key is a **403 with a text/plain body** ("Authentication failed"),
-  not JSON.
-- Every JSON response is an envelope ``{"success", "message", "data"}``, and
-  a refused request can come back **HTTP 200 with ``success: false``** — e.g.
-  a report for a signup the account doesn't own returns
-  ``200 {"success": false, "message": ["access denied"], "data": {}}``.
-  Reading ``data`` without checking ``success`` turns that into an empty
-  report, so ``_request`` raises on it instead.
-- No rate-limit headers are sent and no limit is published. 429 is handled
-  the same way as every other service in case one ever appears.
-- ``group`` / ``groupid`` on a signup is **not** a shared folder: signups
-  created by copying each get their own ``groupid`` under the same group name.
-  Filter on name if you mean "every signup in this group".
+- A bad key is a **403 with a text/plain body** ("Authentication failed"), not JSON.
+- Every JSON response is an envelope ``{"success", "message", "data"}``, and a refused
+  request can be **HTTP 200 with ``success: false``**, e.g. a report for a signup the
+  account doesn't own. Its ``data`` is empty, so reading that alone would look like an
+  empty report. ``_request`` raises instead.
+- No rate limit is published and no rate-limit headers are sent. 429 is handled anyway.
+- ``group`` / ``groupid`` on a signup is **not** a shared folder: copies of a signup each
+  get their own ``groupid`` under the same group name. Filter on the name to get every
+  signup in a group.
 """
 
 import logging
@@ -51,26 +40,26 @@ class SignUpGeniusConnector(BaseConnection):
     """
     SignUpGenius connector (read-only).
 
-    The API key is read from the ``SIGNUPGENIUS_API_KEY_PASSWORD`` environment
-    variable (plain string, not JSON).
+    The API key is read from ``SIGNUPGENIUS_API_KEY_PASSWORD`` (a plain string, not
+    JSON). Find it in SignUpGenius under profile → Settings → Pro Tools → API Management.
+
+    Methods connect on first use. They raise AuthenticationError if the key or the
+    request is refused, RateLimitError on HTTP 429 (after 4 attempts), and
+    ConnectionError on any other failure.
 
     Examples:
         >>> sug = SignUpGeniusConnector()
-        >>> signups = sug.list_signups("active")
-        >>> for s in signups:
+        >>> for s in sug.list_signups("active"):
         ...     slots = sug.get_report(s["signupid"], "filled")
     """
 
     def __init__(self) -> None:
-        """Initialize the SignUpGenius connector."""
         super().__init__()
         self._api_key: Optional[str] = None
 
     def connect(self) -> None:
         """
-        Load the SignUpGenius API key and mark the connector as connected.
-
-        Does not make a live API call; use :meth:`get_profile` to verify the key.
+        Load the API key. Makes no API call; use :meth:`get_profile` to check the key.
 
         Raises:
             CredentialError: If ``SIGNUPGENIUS_API_KEY_PASSWORD`` is not set
@@ -88,24 +77,15 @@ class SignUpGeniusConnector(BaseConnection):
             raise ConnectionError(f"Failed to connect to SignUpGenius: {str(e)}") from e
 
     def disconnect(self) -> None:
-        """Clear the SignUpGenius API key and connection state."""
         self._api_key = None
         self._is_connected = False
         logger.debug("Disconnected from SignUpGenius")
 
     def health_check(self) -> bool:
-        """
-        Check whether the connector is connected and has a non-empty API key.
-
-        Returns:
-            True if connected with a valid-looking key, False otherwise.
-        """
+        """Whether an API key is loaded. Makes no API call."""
         return bool(self._is_connected and self._api_key)
 
-    # ── Internal helpers ──────────────────────────────────────────────
-
     def _ensure_connected(self) -> None:
-        """Auto-connect if not already connected."""
         if not self._is_connected:
             self.connect()
 
@@ -113,15 +93,12 @@ class SignUpGeniusConnector(BaseConnection):
         """
         GET an endpoint and return the envelope's ``data``.
 
-        The key is read *after* connecting, never before: ``requests`` silently
-        drops a query parameter whose value is ``None``, so reading it first on
-        a fresh connector sends an unauthenticated request (the Geocodio bug).
+        Reads the key only after connecting. ``requests`` silently drops a query
+        parameter whose value is None, so reading it first would send the request
+        without a key.
 
         Args:
             endpoint: Path relative to the base URL, e.g. ``"/user/profile/"``
-
-        Returns:
-            The ``data`` member of the response envelope
 
         Raises:
             AuthenticationError: On HTTP 401/403, or ``success: false`` with
@@ -178,23 +155,15 @@ class SignUpGeniusConnector(BaseConnection):
 
         return body.get("data")
 
-    # ── Account ───────────────────────────────────────────────────────
-
     @retry_signupgenius_operation
     def get_profile(self) -> Dict[str, Any]:
         """
-        Get the account profile behind the API key.
+        Get the account profile behind the API key. This is the cheapest key check.
 
-        The cheapest live check that the key works. Includes
-        ``subscription`` (``ispro``, ``prolevel``, ``expiredate``) and
+        Includes ``subscription`` (``ispro``, ``prolevel``, ``expiredate``) and
         ``issubadmin``.
-
-        Returns:
-            Profile dict
         """
         return self._request("/user/profile/") or {}
-
-    # ── Signups ───────────────────────────────────────────────────────
 
     @retry_signupgenius_operation
     def list_signups(self, status: str = "active") -> List[Dict[str, Any]]:
@@ -210,7 +179,7 @@ class SignUpGeniusConnector(BaseConnection):
             seconds) and their ``*string`` forms, ``offset``, ``contactname``
 
         Raises:
-            ValueError: If ``status`` is not one of the three above
+            ValueError: If ``status`` is anything else
         """
         if status not in SIGNUP_STATUSES:
             raise ValueError(f"status must be one of {SIGNUP_STATUSES}, got {status!r}")
@@ -228,13 +197,13 @@ class SignUpGeniusConnector(BaseConnection):
                 or ``"all"`` (both)
 
         Returns:
-            List of slot-row dicts. Rows carry ``slotitemid`` (the slot) and
+            List of slot-row dicts. Rows carry ``slotitemid`` (the slot),
             ``itemmemberid`` (the signup in it; empty on an open slot),
-            ``item``, ``startdate``/``enddate`` (epoch seconds, UTC) and
-            ``offset``, ``myqty``, ``status``, ``waitlist``.
+            ``item``, ``startdate``/``enddate`` (epoch seconds, UTC),
+            ``offset``, ``myqty``, ``status`` and ``waitlist``.
 
         Raises:
-            ValueError: If ``report`` is not one of the three above
+            ValueError: If ``report`` is anything else
             AuthenticationError: If the account can't see this signup
         """
         if report not in REPORT_TYPES:

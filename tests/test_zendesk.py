@@ -496,12 +496,9 @@ class TestWrites:
         assert connected_connector.get_job_status("abc")["status"] == "completed"
 
     def test_write_surface_is_an_explicit_allowlist(self, connector):
-        """The set of mutators is pinned, so adding one takes a deliberate edit.
+        """Adding a method that writes must be a deliberate edit to this list.
 
-        Single-object config writes are supported (they back reviewed
-        config-as-code), but this connector runs against IT's SHARED instance.
-        Widening the write surface -- especially to anything bulk or
-        reconciling -- must be a conscious change to this list, not a drive-by.
+        This connector runs against IT's shared instance; bulk config writes stay out.
         """
         allowed = {
             # tickets
@@ -538,20 +535,11 @@ class TestWrites:
         assert actual == allowed
 
     def test_no_delete_methods_at_all(self, connector):
-        """Nothing in this connector may destroy a config object or a ticket.
-
-        Deletion on a shared instance is the one mistake with no cheap undo, so
-        the capability simply is not exposed.
-        """
+        """Deleting on a shared instance cannot be undone, so no delete is offered."""
         assert [n for n in dir(connector) if n.startswith("delete")] == []
 
     def test_no_bulk_config_mutators(self, connector):
-        """No 'update everything' / reconcile helpers.
-
-        An enumerate-config-and-write-it-back helper is what would let a bug
-        clobber IT's production triggers, macros and views. Bulk writes are
-        limited to tickets (create_many_tickets), which are our own objects.
-        """
+        """A bulk config writer could overwrite IT's production triggers. Bulk is for tickets only."""
         bulk = [
             n
             for n in dir(connector)
@@ -822,13 +810,7 @@ class TestConfigWrites:
     def test_search_stops_paginating_at_max_results(
         self, mock_request, connected_connector
     ):
-        """The cap is the point of this method.
-
-        `list_tickets` walks the WHOLE instance, which on CCEF's shared Zendesk
-        is thousands of other teams' tickets and a big slice of a rate budget
-        IT is already tripping 429s on. A search that ignored max_results would
-        be no better.
-        """
+        """Without the cap a search walks the whole shared instance and its rate budget."""
         page2 = "https://test.zendesk.com/api/v2/search.json?page=2"
         mock_request.side_effect = [
             _make_response(200, {"results": [{"id": 1}, {"id": 2}], "next_page": page2}),

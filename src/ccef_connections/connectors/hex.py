@@ -1,28 +1,17 @@
 """
-Hex connector for CCEF connections library.
+Hex connector: projects, cells (full CRUD), data connections and project runs over
+the Hex public API (https://app.hex.tech/api/v1).
 
-Thin REST client for the Hex public API (https://app.hex.tech/api/v1),
-covering the endpoints verified live against the mvmtcoop workspace on
-2026-07-22: projects, cells (full CRUD), and project runs.
+This connector is transport only. Workflow logic (round-trip editing, YAML export
+via the Hex CLI, guardrails like "never write to a project we don't own") lives in
+the `hex-toolkit` library, which uses this connector. Keep policy out of here.
 
-This connector is transport only. Workflow logic — round-trip editing,
-guardrails like "never write to a project we don't own", YAML export via
-the Hex CLI — lives in the `hex-toolkit` library, which consumes this
-connector. Keep policy out of here.
-
-Uses a Hex personal access token via the {NAME}_PASSWORD env var
-convention (default HEX_API_KEY_PASSWORD). The workspace admin must have
-API access enabled; tokens are created under user settings -> API keys.
-
-Known API quirks (verified 2026-07-22, worth re-testing as Hex ships):
-- `dataConnectionId` passed on cell CREATE does not attach the connection
-  (comes back null) — but a follow-up PATCH with top-level
-  `dataConnectionId` attaches it fine (verified live). update_cell exposes
-  this; hex-toolkit's create_cell verb does the two-step automatically.
-- `label` in a PATCH body is silently ignored; only `contents` updates.
-- Cell writes bump the cell's `id` but keep `staticId` stable. The YAML
-  export's `cellId` equals the API `staticId` — treat `staticId` as the
-  cell's durable identity.
+API quirks (worth re-testing as Hex ships):
+- `dataConnectionId` sent when creating a cell is dropped. Attach it afterwards
+  with update_cell(). hex-toolkit's create_cell verb does both steps.
+- `label` in a PATCH body is silently ignored, so update_cell() can't rename.
+- Writing a cell changes its `id` but not its `staticId`. Treat `staticId` as the
+  cell's durable identity; it equals `cellId` in the YAML export.
 - Rate limits: 60 requests/min per user; 25 concurrent kernels.
 """
 
@@ -49,17 +38,20 @@ class HexConnector(BaseConnection):
     """
     Hex REST API connector: projects, cells, and runs.
 
-    Read calls retry with backoff; write calls (create/update/delete) run
-    single-shot because a retried POST can duplicate a cell. Callers that
-    want retry-on-write must make the operation idempotent themselves.
+    Read calls retry with backoff on rate limits and on any connection or HTTP
+    error other than 401/403. Write calls (create/update/delete/run/cancel) are
+    tried once, because a retried POST can duplicate a cell.
+
+    A 404 is returned as None, not raised, so a list method given an unknown
+    project ID returns an empty list.
 
         >>> with HexConnector() as hex_api:
         ...     projects = hex_api.list_projects()
         ...     cells = hex_api.list_cells(projects[0]["id"])
 
-    Credentials: a personal access token in HEX_API_KEY_PASSWORD (or pass
-    a custom `credential_name`). For a self-hosted / non-default instance,
-    pass `base_url`.
+    Reads a personal access token from HEX_API_KEY_PASSWORD. Tokens are created
+    under user settings -> API keys, and the workspace admin must have enabled API
+    access.
     """
 
     def __init__(
@@ -68,14 +60,11 @@ class HexConnector(BaseConnection):
         base_url: str = HEX_API_BASE,
     ) -> None:
         """
-        Initialize the Hex connector.
-
         Args:
-            credential_name: Credential name to read the token from. The
-                env var read is {credential_name}_PASSWORD.
-                Default: HEX_API_KEY (reads HEX_API_KEY_PASSWORD).
-            base_url: Hex API base URL. Default is the multi-tenant cloud
-                instance; override for single-tenant hosts.
+            credential_name: Credential to read the token from. The env var read
+                is {credential_name}_PASSWORD.
+            base_url: Hex API base URL. The default is the multi-tenant cloud
+                instance; override it for single-tenant hosts.
         """
         super().__init__()
         self._credential_name = credential_name
@@ -84,7 +73,7 @@ class HexConnector(BaseConnection):
 
     def connect(self) -> None:
         """
-        Load the token into memory.
+        Load the token. Makes no API call, so a bad token is not detected here.
 
         Raises:
             CredentialError: If the token is missing
@@ -108,12 +97,7 @@ class HexConnector(BaseConnection):
         logger.debug("Disconnected from Hex")
 
     def health_check(self) -> bool:
-        """
-        Check the connection by listing one project.
-
-        Returns:
-            True if the token is valid and the API is reachable, False otherwise
-        """
+        """Return True if connected and a one-row read of projects succeeds."""
         if not self._is_connected or not self._token:
             return False
         try:
@@ -121,8 +105,6 @@ class HexConnector(BaseConnection):
             return True
         except Exception:
             return False
-
-    # -- HTTP helpers --------------------------------------------------
 
     def _get_headers(self) -> Dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"}
@@ -135,13 +117,13 @@ class HexConnector(BaseConnection):
         json_body: Optional[Dict[str, Any]] = None,
     ) -> Optional[Any]:
         """
-        Central HTTP method with auth headers and standard error mapping.
+        Send one request, connecting first if needed.
 
         Returns parsed JSON, or None for 204/404.
 
         Raises:
             AuthenticationError: For 401/403
-            RateLimitError: For 429 (Hex limit: 60 requests/min per user)
+            RateLimitError: For 429
             ConnectionError: For other 4xx/5xx or network failures
         """
         if not self._is_connected and not self._token:
@@ -190,11 +172,10 @@ class HexConnector(BaseConnection):
         params: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
         """
-        Yield items from a cursor-paginated list endpoint.
+        Yield items from every page of a list endpoint.
 
         Hex list responses look like {"values": [...], "pagination":
-        {"before": ..., "after": ...}}; passing `after` back as a query
-        param fetches the next page.
+        {"before": ..., "after": ...}}. Sending `after` back fetches the next page.
         """
         params = dict(params or {})
         while True:
@@ -208,46 +189,28 @@ class HexConnector(BaseConnection):
                 return
             params["after"] = after
 
-    # -- Projects ------------------------------------------------------
-
     @retry_with_backoff()
     def list_projects(self, params: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         """
-        List all projects the token can view, following pagination.
+        List all projects the token can view.
 
-        NOTE: on a shared workspace (CC lives in TMC's `mvmtcoop`) this
-        includes other member orgs' projects. Filter by owner/creator
-        before doing anything write-shaped.
+        On a shared workspace (CC's is TMC's `mvmtcoop`) this includes other
+        organizations' projects. Filter by owner/creator before writing anything.
 
         Args:
-            params: Optional query params passed through to GET /projects
-                (e.g. {"limit": 100}).
-
-        Returns:
-            List of project metadata dicts.
+            params: Query params passed through to GET /projects
+                (e.g. {"limit": 100})
         """
         return list(self._paginate("/projects", params=params))
 
     @retry_with_backoff()
     def get_project(self, project_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Get metadata for a single project.
-
-        Args:
-            project_id: The project UUID.
-
-        Returns:
-            Project metadata dict, or None if not found.
-        """
+        """Get a project's metadata by UUID, or None if not found."""
         return self._request("GET", f"/projects/{project_id}")
 
     def create_project(self, title: str, description: Optional[str] = None) -> Dict[str, Any]:
         """
         Create a new (draft, unpublished) project owned by the token's user.
-
-        Args:
-            title: Project title.
-            description: Optional project description.
 
         Returns:
             The created project's metadata dict (includes 'id').
@@ -261,54 +224,33 @@ class HexConnector(BaseConnection):
         logger.info(f"Created Hex project '{title}' ({result['id']})")
         return result
 
-    # -- Cells ---------------------------------------------------------
-
     @retry_with_backoff()
     def list_cells(
         self, project_id: str, params: Optional[Dict[str, Any]] = None
     ) -> List[Dict[str, Any]]:
         """
-        List all cells in a project, following pagination.
+        List all cells in a project.
 
-        Each cell dict carries id, staticId, cellType, label, and a
-        `contents` object with exactly one of sqlCell / codeCell /
-        markdownCell populated (INPUT/CHART/MAP cells appear with all
-        three null — their config is not exposed by the API).
+        Each cell dict carries id, staticId, cellType, label, and a `contents`
+        object with one of sqlCell / codeCell / markdownCell populated. INPUT,
+        CHART and MAP cells have all three null: the API does not expose their
+        config.
 
         Args:
             project_id: The project UUID.
-            params: Optional extra query params.
-
-        Returns:
-            List of cell dicts.
+            params: Extra query params.
         """
         merged = {"projectId": project_id, **(params or {})}
         return list(self._paginate("/cells", params=merged))
 
     @retry_with_backoff()
     def get_cell(self, cell_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Get a single cell by its (current, non-static) ID.
-
-        Args:
-            cell_id: The cell's `id` (NOT `staticId`).
-
-        Returns:
-            Cell dict, or None if not found.
-        """
+        """Get a cell by its current `id` (NOT `staticId`), or None if not found."""
         return self._request("GET", f"/cells/{cell_id}")
 
     @retry_with_backoff()
     def get_cell_output(self, cell_id: str) -> Optional[Any]:
-        """
-        Get a cell's output from its latest run.
-
-        Args:
-            cell_id: The cell's `id`.
-
-        Returns:
-            The output payload, or None if not found / no output.
-        """
+        """Get a cell's output from its latest run by `id`, or None if there is none."""
         return self._request("GET", f"/cells/{cell_id}/output")
 
     def create_cell(
@@ -328,12 +270,10 @@ class HexConnector(BaseConnection):
             contents: The contents object, keyed by cell kind, e.g.
                 {"sqlCell": {"source": "SELECT 1", "outputDataframe": "df"}}
                 or {"markdownCell": {"source": "# hi"}}.
-            label: Optional display label (becomes the extractor filename —
-                name it like the intended file stem).
-            data_connection_id: Data connection UUID for SQL cells. QUIRK:
-                create drops this (comes back null) — verify it attached,
-                and if not, PATCH it via update_cell(cell_id,
-                data_connection_id=...), which works.
+            label: Display label. hex-toolkit uses it as the exported file's name.
+            data_connection_id: Data connection UUID for SQL cells. ⚠ The API drops
+                this on create. If it comes back null, attach it with
+                update_cell(cell_id, data_connection_id=...).
 
         Returns:
             The created cell dict.
@@ -362,13 +302,8 @@ class HexConnector(BaseConnection):
         """
         Update a cell's contents and/or data connection in the project draft.
 
-        This is also the working path for attaching a data connection —
-        create drops `dataConnectionId`, but PATCHing it top-level here
-        attaches it (verified live 2026-07-22).
-
-        QUIRK: `label` changes via PATCH are silently ignored by the API.
-        The returned cell keeps its `staticId`; treat that as the durable
-        identity across edits.
+        The returned cell has a new `id` and the same `staticId`. Labels can't be
+        changed through the API.
 
         Args:
             cell_id: The cell's `id` (NOT `staticId`).
@@ -377,6 +312,10 @@ class HexConnector(BaseConnection):
 
         Returns:
             The updated cell dict.
+
+        Raises:
+            ConnectionError: If neither contents nor data_connection_id is given,
+                the cell is not found, or the request fails
         """
         body: Dict[str, Any] = {}
         if contents is not None:
@@ -393,14 +332,10 @@ class HexConnector(BaseConnection):
 
     def delete_cell(self, cell_id: str) -> bool:
         """
-        Delete a cell from the project draft.
-
-        Args:
-            cell_id: The cell's `id` (NOT `staticId`).
+        Delete a cell from the project draft by its `id` (NOT `staticId`).
 
         Returns:
-            True if the API confirmed the deletion, False if the cell was
-            not found.
+            True if the API confirmed the deletion, False if the cell was not found.
         """
         result = self._request("DELETE", f"/cells/{cell_id}")
         deleted = bool(result and result.get("cellId"))
@@ -408,21 +343,17 @@ class HexConnector(BaseConnection):
             logger.info(f"Deleted cell {cell_id}")
         return deleted
 
-    # -- Data connections ------------------------------------------------
-
     @retry_with_backoff()
     def list_data_connections(
         self, params: Optional[Dict[str, Any]] = None
     ) -> List[Dict[str, Any]]:
         """
-        List workspace data connections (id, name, type), pagination followed.
+        List workspace data connections (id, name, type).
 
-        Use this to find the UUID to attach to SQL cells — e.g. CC's
-        BigQuery connection is named "COM Service Account".
+        This is where to find the UUID to attach to SQL cells. CC's BigQuery
+        connection is named "COM Service Account".
         """
         return list(self._paginate("/data-connections", params=params))
-
-    # -- Runs ----------------------------------------------------------
 
     def run_project(
         self, project_id: str, options: Optional[Dict[str, Any]] = None
@@ -430,13 +361,12 @@ class HexConnector(BaseConnection):
         """
         Trigger a run of the latest PUBLISHED version of a project.
 
-        (Draft runs are not exposed by the REST API — the Hex CLI's
-        `hex project run` covers that.)
+        The REST API can't run drafts; the Hex CLI's `hex project run` can.
 
         Args:
             project_id: The project UUID.
-            options: Optional run options passed through as the request
-                body (e.g. {"updatePublishedResults": true}, input params).
+            options: Run options, sent as the request body
+                (e.g. {"updatePublishedResults": true}, input params).
 
         Returns:
             Run metadata dict (includes 'runId').
@@ -452,49 +382,33 @@ class HexConnector(BaseConnection):
         self, project_id: str, params: Optional[Dict[str, Any]] = None
     ) -> Optional[Dict[str, Any]]:
         """
-        Get run history/status for a project.
+        Get a project's run history and status.
 
         Args:
             project_id: The project UUID.
-            params: Optional query params (limit, statusFilter, ...).
+            params: Query params (limit, statusFilter, ...).
 
         Returns:
-            The runs response dict, or None if not found.
+            The runs response dict (one page), or None if not found.
         """
         return self._request("GET", f"/projects/{project_id}/runs", params=params)
 
     @retry_with_backoff()
     def get_run(self, project_id: str, run_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Get the status of a specific run.
-
-        Args:
-            project_id: The project UUID.
-            run_id: The run UUID.
-
-        Returns:
-            Run status dict, or None if not found.
-        """
+        """Get the status of one run, or None if not found."""
         return self._request("GET", f"/projects/{project_id}/runs/{run_id}")
 
     def cancel_run(self, project_id: str, run_id: str) -> None:
-        """
-        Cancel a running project run.
-
-        Args:
-            project_id: The project UUID.
-            run_id: The run UUID.
-        """
+        """Cancel a run. An unknown run is not reported as an error."""
         self._request("DELETE", f"/projects/{project_id}/runs/{run_id}")
         logger.info(f"Cancelled run {run_id} of project {project_id}")
 
 
 def _parse_retry_after(headers: Any) -> int:
     """
-    Extract a retry-after duration in seconds from a rate-limit response.
+    Return the Retry-After header in seconds.
 
-    Defaults to 60s (one full rate-limit window) if the header is absent
-    or unparseable.
+    Defaults to 60, one full rate-limit window, if it is missing or unparseable.
     """
     retry_after = headers.get("Retry-After")
     if retry_after:

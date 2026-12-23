@@ -1,21 +1,15 @@
 """
-Google Drive connector for CCEF connections library.
+Google Drive connector: folders, file uploads, renames and permissions.
 
-File-level Drive access: find/create folders, list a folder, upload binaries,
-rename, and grant, list or revoke access. This is the connector for moving
-FILES into Drive.
-Spreadsheet creation and cell writes belong to SheetsWriterConnector, which
-drives the Sheets API and only touches Drive to place a spreadsheet.
+To create spreadsheets or write cells, use SheetsWriterConnector.
 
-Uses the same GOOGLE_SHEETS_CREDENTIALS_PASSWORD service account as the two
-Sheets connectors, so a folder that SA can already write is immediately
-usable here.
+Uses the GOOGLE_SHEETS_CREDENTIALS_PASSWORD service account, as the Sheets
+connectors do, so a folder that account can already write is usable here.
 
-SHARED DRIVES: every call passes supportsAllDrives/includeItemsFromAllDrives.
-A service account can hold a FOLDER-level grant on a shared drive without
-being a member of the drive itself -- in that case Drive reports no shared
-drive memberships while the folder is still fully writable. Do not infer
-"no access" from an empty drives.list().
+Shared drives: a service account can hold a grant on a FOLDER in a shared drive
+without being a member of the drive. Drive then lists no shared drives for it
+although the folder is writable, so an empty drives.list() does not mean "no
+access".
 
 Examples:
     >>> drive = DriveConnector()
@@ -47,7 +41,7 @@ def _escape(value: str) -> str:
 
 
 class DriveConnector(BaseConnection):
-    """Google Drive file connector with service account authentication."""
+    """Google Drive file connector. Methods connect on first use."""
 
     SCOPES = ["https://www.googleapis.com/auth/drive"]
 
@@ -55,14 +49,12 @@ class DriveConnector(BaseConnection):
         super().__init__()
         self._credentials: Optional[Credentials] = None
 
-    # -- Lifecycle ----------------------------------------------------------
-
     def connect(self) -> None:
         """
-        Establish a Drive v3 client using service account credentials.
+        Build a Drive v3 client from the service account credentials.
 
         Raises:
-            CredentialError: If credentials are missing or invalid
+            CredentialError: If the credentials are missing or invalid
             ConnectionError: If the client cannot be built
         """
         try:
@@ -81,13 +73,12 @@ class DriveConnector(BaseConnection):
             raise ConnectionError(f"Failed to connect to Google Drive: {exc}") from exc
 
     def disconnect(self) -> None:
-        """Release the Drive client."""
         self._client = None
         self._credentials = None
         self._is_connected = False
 
     def health_check(self) -> bool:
-        """Return True if a trivial Drive call succeeds."""
+        """Whether a small Drive call succeeds, connecting first if needed."""
         try:
             self._svc().files().list(
                 pageSize=1,
@@ -107,15 +98,14 @@ class DriveConnector(BaseConnection):
             raise ConnectionError("Not connected to Google Drive")
         return self._client
 
-    # -- Folders ------------------------------------------------------------
-
     @retry_google_operation
     def find_folder(self, name: str, parent_id: str) -> Optional[str]:
         """
-        Find a folder by exact name inside a parent folder.
+        Find a folder by exact name directly inside a parent folder.
 
         Returns:
-            The folder id, or None if no folder of that name is there.
+            The folder id, or None if there is none. If several share the name,
+            one of them.
         """
         query = (
             f"'{_escape(parent_id)}' in parents and name = '{_escape(name)}' "
@@ -136,16 +126,7 @@ class DriveConnector(BaseConnection):
         return hits[0]["id"] if hits else None
 
     def get_or_create_folder(self, name: str, parent_id: str) -> str:
-        """
-        Find a folder by name inside parent_id, creating it if absent.
-
-        Args:
-            name: Folder name, matched exactly
-            parent_id: The folder to look in / create under
-
-        Returns:
-            The folder id.
-        """
+        """Return the id of a folder by exact name in parent_id, creating it if absent."""
         existing = self.find_folder(name, parent_id)
         if existing:
             return existing
@@ -169,10 +150,8 @@ class DriveConnector(BaseConnection):
 
         Args:
             folder_id: The folder to list
-            fields: Per-file fields to request (always includes id and name)
-
-        Returns:
-            A list of file resources.
+            fields: Comma-separated Drive file fields to return for each item.
+                This replaces the default, so include id and name if you need them.
         """
         out: List[Dict[str, Any]] = []
         token = None
@@ -195,8 +174,6 @@ class DriveConnector(BaseConnection):
             if not token:
                 return out
 
-    # -- Files --------------------------------------------------------------
-
     @retry_google_operation
     def upload_file(
         self,
@@ -209,19 +186,22 @@ class DriveConnector(BaseConnection):
         """
         Upload a local file into a Drive folder.
 
-        This always CREATES. Drive permits two files of the same name in one
-        folder, so a caller that must not duplicate is responsible for
-        checking first (see list_folder).
+        This always creates a new file. Drive allows two files of the same name
+        in one folder, so check first (see list_folder) if you must not
+        duplicate, and use update_file_content to replace a file.
 
         Args:
             local_path: Path to the file on disk
             name: Name to give the file in Drive
             folder_id: Destination folder
-            mime_type: Content type; guessed by Drive when None
+            mime_type: Content type; sent as application/octet-stream when None
             resumable: Use a resumable upload (right for anything large)
 
         Returns:
             {"id": ..., "name": ..., "webViewLink": ...}
+
+        Raises:
+            FileNotFoundError: If local_path does not exist
         """
         if not os.path.exists(local_path):
             raise FileNotFoundError(f"Local file not found: {local_path}")
@@ -252,27 +232,24 @@ class DriveConnector(BaseConnection):
         resumable: bool = True,
     ) -> Dict[str, Any]:
         """
-        Replace a Drive file's CONTENT in place, keeping its id and link.
+        Replace a Drive file's content in place.
 
-        The counterpart to upload_file(), which always creates. Without this,
-        a caller that maintains a generated file in Drive -- a README, a
-        manifest, an export -- can only rename it or upload a second copy, so
-        **editing the text produced a file whose name said it was updated and
-        whose body was not**. That is worse than no update at all, and it is
-        exactly what happened to the EP photo folders' README.
-
-        Existing links, permissions and the file's revision history survive;
-        anyone holding the link sees the new content.
+        The id, links, permissions and revision history all stay, so anyone
+        holding the link sees the new content.
 
         Args:
             file_id: The file to overwrite
             local_path: Path to the replacement content on disk
-            name: Also rename, when given
-            mime_type: Content type; unchanged when None
+            name: Also rename the file, when given
+            mime_type: Content type; sent as application/octet-stream when None,
+                so pass the file's own type to keep it
             resumable: Use a resumable upload
 
         Returns:
-            {"id", "name", "webViewLink"}
+            {"id": ..., "name": ..., "webViewLink": ...}
+
+        Raises:
+            FileNotFoundError: If local_path does not exist
         """
         if not os.path.exists(local_path):
             raise FileNotFoundError(f"Local file not found: {local_path}")
@@ -314,7 +291,7 @@ class DriveConnector(BaseConnection):
 
     @retry_google_operation
     def get_file(self, file_id: str, fields: str = "id,name,webViewLink") -> Dict[str, Any]:
-        """Fetch one file's metadata."""
+        """Fetch one file's metadata. ``fields`` is a comma-separated field list."""
         return (
             self._svc()
             .files()
@@ -329,9 +306,8 @@ class DriveConnector(BaseConnection):
         """
         Grant a person access to a file or folder.
 
-        Idempotent in effect: re-granting a role someone already holds is
-        accepted by Drive. This never REVOKES -- removing access is left as a
-        deliberate human action.
+        Granting a role the person already holds is accepted. To take access
+        away, use remove_permission.
 
         Args:
             file_id: File or folder to share
@@ -352,18 +328,13 @@ class DriveConnector(BaseConnection):
         """
         Every permission on a file or folder, inherited ones included.
 
-        INHERITANCE IS THE POINT OF THE `inherited` FLAG, and reading it is
-        what separates "we granted this" from "the shared drive did". Inside
-        a shared drive most permissions on a subfolder are inherited from the
-        drive's own membership -- the organizers, an all-staff group, the
-        service account's folder grant -- and a caller reconciling grants
-        against a registry MUST NOT treat those as its own. Drive reports the
-        flag under permissionDetails for shared-drive items, so it is
-        normalised onto the row here as `inherited` and `inherited_from`.
+        Inside a shared drive, most permissions on a subfolder are inherited
+        from the drive's own membership. A caller reconciling grants against a
+        list of its own must skip the rows where `inherited` is True.
 
         Returns:
-            [{"id", "type", "role", "email", "domain", "inherited",
-              "inherited_from"}]
+            [{"id", "type", "role", "email", "domain", "deleted", "inherited",
+              "inherited_from"}]. `email` is lower-cased, or None.
         """
         out: List[Dict[str, Any]] = []
         page_token: Optional[str] = None
@@ -404,13 +375,10 @@ class DriveConnector(BaseConnection):
     @retry_google_operation
     def remove_permission(self, file_id: str, permission_id: str) -> None:
         """
-        Revoke one permission by its id.
+        Revoke one permission, by the id from list_permissions().
 
-        The counterpart to share_file(), and deliberately separate from it:
-        share_file() documents that removing access is a human decision, and
-        this does not change that -- it gives a caller that has ALREADY made
-        the decision a way to carry it out. An inherited permission cannot be
-        removed here; it has to go from whatever it is inherited from.
+        An inherited permission cannot be removed here. Remove it from the
+        folder or drive it is inherited from.
         """
         self._svc().permissions().delete(
             fileId=file_id, permissionId=permission_id, supportsAllDrives=True

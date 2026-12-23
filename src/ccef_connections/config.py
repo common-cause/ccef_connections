@@ -1,9 +1,4 @@
-"""
-Configuration management for CCEF connections.
-
-This module provides the ConfigManager class for reading configuration
-from Google Sheets with caching and environment variable overrides.
-"""
+"""Configuration read from a Google Sheet, with caching and environment overrides."""
 
 import logging
 import os
@@ -18,27 +13,25 @@ logger = logging.getLogger(__name__)
 
 class ConfigManager:
     """
-    Configuration manager that reads from Google Sheets.
+    Application configuration read from a Google Sheet.
 
-    This class provides a convenient way to manage application configuration
-    using Google Sheets as the source of truth, with caching and environment
-    variable overrides.
+    The worksheet needs ``Section``, ``Key`` and ``Value`` columns; others are ignored:
 
-    The expected Google Sheets structure is:
     | Section    | Key        | Value        | Description          |
     |------------|------------|--------------|----------------------|
     | airtable   | base_id    | appXXX       | Airtable base ID     |
     | airtable   | table_name | Test Input   | Table name           |
-    | ...        | ...        | ...          | ...                  |
+
+    An environment variable ``CCEF_{SECTION}_{KEY}`` overrides the value of a key that
+    is in the sheet. It cannot add a key.
+
+    Values are converted: "true", "yes" and "1" become True; "false", "no" and "0"
+    become False; other numbers become int or float.
 
     Examples:
         >>> config_mgr = ConfigManager(sheets_id='YOUR_SPREADSHEET_ID')
-        >>> config = config_mgr.get_config()
-        >>> base_id = config['airtable']['base_id']
-        >>>
-        >>> # Refresh config from Sheets
-        >>> config_mgr.refresh()
-        >>> config = config_mgr.get_config()
+        >>> base_id = config_mgr.get('airtable', 'base_id')
+        >>> config_mgr.refresh()  # re-read the sheet now
     """
 
     def __init__(
@@ -49,13 +42,14 @@ class ConfigManager:
         auto_refresh: bool = True,
     ) -> None:
         """
-        Initialize the ConfigManager.
+        Set up the manager. The sheet is read on first use.
 
         Args:
             sheets_id: Google Sheets spreadsheet ID
-            worksheet_name: Name of the worksheet containing config (default: "Config")
-            ttl: Time-to-live for cache in seconds (default: 300 = 5 minutes)
-            auto_refresh: Whether to auto-refresh when cache expires (default: True)
+            worksheet_name: Worksheet holding the config
+            ttl: Cache lifetime in seconds
+            auto_refresh: Re-read the sheet when the cache is empty or expired. If
+                False, call :meth:`refresh` before the first read.
         """
         self._sheets_id = sheets_id
         self._worksheet_name = worksheet_name
@@ -71,29 +65,26 @@ class ConfigManager:
 
     def get_config(self, refresh_if_expired: bool = True) -> Dict[str, Dict[str, Any]]:
         """
-        Get the configuration.
-
-        Returns a nested dictionary with sections as top-level keys.
+        Get the whole configuration as ``{section: {key: value}}``.
 
         Args:
-            refresh_if_expired: Whether to auto-refresh if cache expired (default: True)
+            refresh_if_expired: If False, return an expired cache instead of
+                re-reading the sheet
 
-        Returns:
-            Nested dictionary of configuration values
+        Raises:
+            ConfigurationError: If the sheet cannot be read, or nothing is cached and
+                refreshing is off
 
         Examples:
             >>> config = config_mgr.get_config()
             >>> print(config['airtable']['base_id'])
-            >>> print(config['openai']['model'])
         """
         current_time = time.time()
 
-        # Check if cache is valid
         if self._config_cache is not None and not self._is_cache_expired(current_time):
             logger.debug("Returning cached configuration")
             return self._config_cache
 
-        # Cache is invalid or expired
         if self._auto_refresh and refresh_if_expired:
             logger.debug("Cache expired or empty, refreshing configuration")
             self.refresh()
@@ -101,7 +92,7 @@ class ConfigManager:
                 raise ConfigurationError("Failed to load configuration")
             return self._config_cache
 
-        # Return cached config even if expired (if auto_refresh is disabled)
+        # Refreshing is off, so an expired cache is better than nothing.
         if self._config_cache is not None:
             logger.warning("Returning expired cached configuration")
             return self._config_cache
@@ -112,10 +103,7 @@ class ConfigManager:
 
     def refresh(self) -> None:
         """
-        Refresh configuration from Google Sheets.
-
-        This will fetch the latest configuration from the spreadsheet
-        and update the cache.
+        Re-read the configuration from Google Sheets and update the cache.
 
         Raises:
             ConfigurationError: If configuration cannot be loaded
@@ -123,22 +111,17 @@ class ConfigManager:
         try:
             logger.info("Refreshing configuration from Google Sheets")
 
-            # Initialize connector if needed
             if self._sheets_connector is None:
                 self._sheets_connector = SheetsConnector()
 
-            # Read configuration from Sheets
             config_data = self._sheets_connector.get_worksheet_as_dicts(
                 self._sheets_id, self._worksheet_name
             )
 
-            # Convert to nested dictionary structure
             config = self._parse_config(config_data)
 
-            # Apply environment variable overrides
             config = self._apply_env_overrides(config)
 
-            # Update cache
             self._config_cache = config
             self._cache_timestamp = time.time()
 
@@ -152,18 +135,9 @@ class ConfigManager:
         self, section: str, key: str, default: Any = None
     ) -> Any:
         """
-        Get a specific configuration value.
-
-        Args:
-            section: Configuration section name
-            key: Configuration key name
-            default: Default value if not found
-
-        Returns:
-            Configuration value or default
+        Get one configuration value, or ``default`` if the section or key is missing.
 
         Examples:
-            >>> base_id = config_mgr.get('airtable', 'base_id')
             >>> model = config_mgr.get('openai', 'model', default='gpt-4o')
         """
         config = self.get_config()
@@ -176,15 +150,7 @@ class ConfigManager:
         logger.debug("Configuration cache cleared")
 
     def _is_cache_expired(self, current_time: float) -> bool:
-        """
-        Check if the cache has expired.
-
-        Args:
-            current_time: Current timestamp
-
-        Returns:
-            True if cache is expired, False otherwise
-        """
+        """Return whether the cache is at least ``ttl`` seconds old."""
         age = current_time - self._cache_timestamp
         return age >= self._ttl
 
@@ -192,16 +158,10 @@ class ConfigManager:
         self, config_data: list[Dict[str, Any]]
     ) -> Dict[str, Dict[str, Any]]:
         """
-        Parse configuration data into nested dictionary.
+        Turn sheet rows into ``{section: {key: value}}``.
 
-        Expected format:
-        [{'Section': 'airtable', 'Key': 'base_id', 'Value': 'appXXX', ...}, ...]
-
-        Args:
-            config_data: List of configuration rows as dictionaries
-
-        Returns:
-            Nested dictionary with sections and keys
+        Rows look like ``{'Section': 'airtable', 'Key': 'base_id', 'Value': 'appXXX'}``.
+        Rows without a section or key are skipped with a warning.
         """
         config: Dict[str, Dict[str, Any]] = {}
 
@@ -214,67 +174,48 @@ class ConfigManager:
                 logger.warning(f"Skipping invalid config row: {row}")
                 continue
 
-            # Create section if it doesn't exist
             if section not in config:
                 config[section] = {}
 
-            # Store the value
             config[section][key] = self._convert_value(value)
 
         return config
 
     def _convert_value(self, value: Any) -> Any:
         """
-        Convert string values to appropriate types.
+        Convert a string to bool, int or float, in that order, if it looks like one.
 
-        Attempts to convert to int, float, or boolean.
-        Returns original string if conversion fails.
-
-        Args:
-            value: Value to convert
-
-        Returns:
-            Converted value
+        "1" and "0" therefore become True and False, not integers. Values that are not
+        strings, and strings that match nothing, come back unchanged.
         """
         if not isinstance(value, str):
             return value
 
-        # Try boolean
         value_lower = value.lower()
         if value_lower in ("true", "yes", "1"):
             return True
         if value_lower in ("false", "no", "0"):
             return False
 
-        # Try integer
         try:
             return int(value)
         except ValueError:
             pass
 
-        # Try float
         try:
             return float(value)
         except ValueError:
             pass
 
-        # Return as string
         return value
 
     def _apply_env_overrides(
         self, config: Dict[str, Dict[str, Any]]
     ) -> Dict[str, Dict[str, Any]]:
         """
-        Apply environment variable overrides.
+        Replace values with ``CCEF_{SECTION}_{KEY}`` environment variables, in place.
 
-        Environment variables in format: CCEF_SECTION_KEY override
-        corresponding config values.
-
-        Args:
-            config: Configuration dictionary
-
-        Returns:
-            Configuration with environment overrides applied
+        Only keys already in ``config`` are looked up.
         """
         for section in config:
             for key in config[section]:
@@ -289,24 +230,14 @@ class ConfigManager:
 
     @property
     def cache_age(self) -> float:
-        """
-        Get the age of the current cache in seconds.
-
-        Returns:
-            Cache age in seconds, or 0 if no cache
-        """
+        """Age of the cache in seconds, or 0 if there is no cache."""
         if self._cache_timestamp == 0:
             return 0.0
         return time.time() - self._cache_timestamp
 
     @property
     def is_cache_valid(self) -> bool:
-        """
-        Check if the cache is valid (not expired).
-
-        Returns:
-            True if cache is valid, False otherwise
-        """
+        """Whether there is a cache and it has not expired."""
         if self._config_cache is None:
             return False
         return not self._is_cache_expired(time.time())
