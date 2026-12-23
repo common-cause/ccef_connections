@@ -135,7 +135,7 @@ class GoogleAddressValidationConnector(BaseConnection):
                 API or billing account
         """
         lines = [address_lines] if isinstance(address_lines, str) else list(address_lines)
-        lines = [l for l in (s.strip() for s in lines if s) if l]
+        lines = [line for line in (s.strip() for s in lines if s) if line]
         if not lines:
             raise ValueError("address_lines is empty")
         address: Dict[str, Any] = {"regionCode": region_code, "addressLines": lines}

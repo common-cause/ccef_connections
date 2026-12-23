@@ -12,6 +12,7 @@ import requests
 
 from ccef_connections.connectors.ptv import (
     PTV_API_BASE,
+    PTV_DEFAULT_TIMEOUT,
     PTV_DEFAULT_USERNAME,
     PTVConnector,
     _ENDPOINT_SHIFT_VOLUNTEERS,
@@ -210,7 +211,7 @@ class TestFetchCsv:
         assert args[0] == _ENDPOINT_STATE_SHIFTS
         assert kwargs["params"] == {"key": FAKE_API_KEY, "state_code": "PA"}
         assert kwargs["auth"] == (PTV_DEFAULT_USERNAME, FAKE_API_KEY)
-        assert kwargs["timeout"] == 60
+        assert kwargs["timeout"] == PTV_DEFAULT_TIMEOUT
 
     @patch("ccef_connections.connectors.ptv.requests.get")
     def test_returns_raw_csv_text(self, mock_get, connected_connector):

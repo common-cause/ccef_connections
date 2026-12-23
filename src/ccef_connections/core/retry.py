@@ -249,14 +249,13 @@ def retry_openai_operation(func: Callable) -> Callable:
     """
     Decorator for OpenAI API operations with rate limit handling.
 
-    Handles 429 (rate limit) errors with exponential backoff.
-
-    Only retries on RateLimitError. The connector goes through langchain onto
-    the ``openai`` SDK, which already retries 429, 5xx, and connection errors
-    internally (``max_retries=2`` by default), so transient failures are
-    absorbed a layer below this one. Model/prompt/quota errors surface
-    immediately rather than costing five attempts of backoff — and a completion
-    is billed per attempt, which is another reason not to replay blindly.
+    Only retries on *our* RateLimitError, which nothing in the OpenAI path
+    raises today: ``openai.RateLimitError`` is an unrelated class and passes
+    straight through. The working retry is the ``openai`` SDK's own, a layer
+    below (429, 5xx and connection errors, ``max_retries=2`` by default). Don't
+    add the SDK's class here: it would multiply the two layers, and it would
+    replay exhausted quota, which OpenAI also reports as HTTP 429. The connector
+    tells the SDK not to retry that case; see ``_stop_quota_retry`` there.
 
     Args:
         func: The function to decorate
@@ -383,12 +382,33 @@ def retry_zoom_operation(func: Callable) -> Callable:
     )(func)
 
 
+_action_network_backoff = wait_exponential(multiplier=2.0, min=1.0, max=60.0)
+
+
+def _wait_for_action_network_rate_limit(retry_state) -> float:
+    """
+    Exponential backoff, or Action Network's ``Retry-After`` + 2s if longer.
+
+    Backoff stays the floor because AN's per-second limit often sends no
+    ``Retry-After``, and the connector then reports 1s. The header matters for
+    creating or retargeting a message, which AN allows once every 30 seconds:
+    backoff alone (2+4+8+16s) gives up right at that boundary. Capped at 60s so
+    an odd header cannot park a job.
+    """
+    wait = _action_network_backoff(retry_state)
+    exc = retry_state.outcome.exception()
+    if isinstance(exc, RateLimitError) and exc.retry_after:
+        wait = max(wait, float(exc.retry_after) + 2.0)
+    return min(wait, 60.0)
+
+
 def retry_action_network_operation(func: Callable) -> Callable:
     """
     Decorator for Action Network API operations with retry logic.
 
     Action Network has a rate limit of 4 requests per second.
-    This implements exponential backoff with 5 attempts.
+    This implements exponential backoff with 5 attempts, waiting longer when
+    AN's Retry-After asks for it (see _wait_for_action_network_rate_limit).
 
     Only retries on RateLimitError. The connector translates HTTP status into
     our exception hierarchy, so ConnectionError here wraps a 4xx/5xx response
@@ -416,7 +436,7 @@ def retry_action_network_operation(func: Callable) -> Callable:
     """
     return retry(
         stop=stop_after_attempt(5),
-        wait=wait_exponential(multiplier=2.0, min=1.0, max=60.0),
+        wait=_wait_for_action_network_rate_limit,
         retry=retry_if_exception_type(RateLimitError),
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,

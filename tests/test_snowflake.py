@@ -208,7 +208,7 @@ def test_query_dicts_zips_columns(connected):
 
 
 def test_query_to_dataframe(connected):
-    pd = pytest.importorskip("pandas")
+    pytest.importorskip("pandas")
     cursor = _cursor_of(connected)
     cursor.description = [("A",)]
     cursor.fetchall.return_value = [(1,), (2,)]

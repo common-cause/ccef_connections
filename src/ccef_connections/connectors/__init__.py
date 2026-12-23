@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from .action_network import ActionNetworkConnector
     from .actblue import ActBlueConnector
     from .airtable import AirtableConnector
+    from .airtable_webhooks import AirtableWebhooksConnector
     from .asana import AsanaConnector
     from .bigquery import BigQueryConnector
     from .callhub import CallHubConnector
@@ -51,6 +52,7 @@ _LAZY_IMPORTS = {
     "ActionNetworkConnector": ("action_network", None),
     "ActBlueConnector": ("actblue", None),
     "AirtableConnector": ("airtable", "airtable"),
+    "AirtableWebhooksConnector": ("airtable_webhooks", None),
     "AsanaConnector": ("asana", None),
     "BigQueryConnector": ("bigquery", "bigquery"),
     "CallHubConnector": ("callhub", None),

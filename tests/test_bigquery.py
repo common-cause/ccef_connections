@@ -1,6 +1,6 @@
 """Tests for the BigQuery connector."""
 
-from unittest.mock import MagicMock, PropertyMock, patch, call
+from unittest.mock import MagicMock, patch
 
 import pytest
 from tenacity import stop_after_attempt
