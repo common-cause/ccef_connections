@@ -423,6 +423,15 @@ class TestTableExists:
 
         assert result is False
 
+    @pytest.mark.parametrize("error", ["ServiceUnavailable", "Forbidden", "GatewayTimeout"])
+    def test_table_exists_raises_when_it_cannot_tell(self, connected_connector, error):
+        from google.api_core import exceptions as gexc
+
+        connected_connector._client.get_table.side_effect = getattr(gexc, error)("nope")
+
+        with pytest.raises(getattr(gexc, error)):
+            connected_connector.table_exists("dataset.my_table")
+
     def test_table_exists_with_full_table_id(self, connected_connector):
         connected_connector._client.get_table.return_value = MagicMock()
 

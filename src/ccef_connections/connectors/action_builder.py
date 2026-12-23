@@ -191,7 +191,8 @@ class ActionBuilderConnector(BaseConnection):
 
         if resp.status_code >= 400:
             raise ConnectionError(
-                f"Action Builder API error {resp.status_code}: {resp.text}"
+                f"Action Builder API error {resp.status_code}: {resp.text}",
+                status_code=resp.status_code,
             )
 
         return resp.json()
@@ -570,6 +571,10 @@ class ActionBuilderConnector(BaseConnection):
 
         Returns:
             'ok' if the tagging was deleted, '404' if it was already absent.
+
+        Raises:
+            ConnectionError: On any other error, including a timeout. The tagging may
+                still be there.
         """
         try:
             self._request(
@@ -578,7 +583,7 @@ class ActionBuilderConnector(BaseConnection):
             )
             return 'ok'
         except ConnectionError as e:
-            if "404" in str(e):
+            if e.status_code == 404:
                 logger.debug(
                     f"delete_tagging: tagging {tagging_id} already absent (404)"
                 )

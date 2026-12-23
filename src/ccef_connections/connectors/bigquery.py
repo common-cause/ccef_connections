@@ -8,6 +8,7 @@ data warehouse operations using service account authentication.
 import logging
 from typing import Any, Dict, List, Optional, Literal
 
+from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 from google.oauth2.service_account import Credentials
 
@@ -240,7 +241,12 @@ class BigQueryConnector(BaseConnection):
             table_id: Table ID in format 'dataset.table' or 'project.dataset.table'
 
         Returns:
-            True if table exists, False otherwise
+            True if the table exists, False if BigQuery says it does not
+
+        Raises:
+            Exception: The client's own error for anything but "not found" (no
+                permission, timeout, expired login). Callers create or overwrite a
+                table on False, so "could not tell" must not return it.
 
         Examples:
             >>> connector = BigQueryConnector(project_id='your-project')
@@ -258,7 +264,7 @@ class BigQueryConnector(BaseConnection):
             self._client.get_table(full_table_id)
             logger.debug(f"Table exists: {table_id}")
             return True
-        except Exception:
+        except NotFound:
             logger.debug(f"Table does not exist: {table_id}")
             return False
 
